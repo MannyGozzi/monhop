@@ -32,7 +32,8 @@ use windows_sys::Win32::{
             MAPVK_VK_TO_VSC_EX, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
             MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
             MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP,
-            MOUSEINPUT, MapVirtualKeyW, SendInput,
+            MOUSEINPUT, MapVirtualKeyW, SendInput, VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_LSHIFT,
+            VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_SHIFT,
         },
         Input::{
             GetRawInputData, GetRegisteredRawInputDevices, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE,
@@ -52,7 +53,9 @@ use crate::{
         CaptureCommand, ControlCompletion, ControlError, ControlReader, ControlWriter,
         control_channel,
     },
-    capture_decode::{DecodedInput, decode_keyboard, decode_mouse, is_pen_or_touch},
+    capture_decode::{
+        DecodedInput, RIGHT_SHIFT_MAKE_CODE, decode_keyboard, decode_mouse, is_pen_or_touch,
+    },
     capture_motion::{RawMotion, RemoteMotion},
     capture_physical::{HeldInput, LocalTransfer, PhysicalCapture},
     desktop_state::ordinary_desktop_is_active,
@@ -514,16 +517,18 @@ struct IgnoredInputCounts {
     unsourced_motion_samples: u64,
     unmapped_held_keys: u64,
     recovered_releases: u64,
+    released_by_other_programs: u64,
 }
 
 impl Drop for CallbackState {
     fn drop(&mut self) {
         log::info!(
-            "ignored {} unsupported events, {} unsourced motion samples, {} unmapped held keys; recovered {} releases",
+            "ignored {} unsupported events, {} unsourced motion samples, {} unmapped held keys; recovered {} releases; {} presses ended by another program's release",
             self.ignored.unsupported_events,
             self.ignored.unsourced_motion_samples,
             self.ignored.unmapped_held_keys,
             self.ignored.recovered_releases,
+            self.ignored.released_by_other_programs,
         );
         log::info!("{}", self.motion.summary(self.shared.origin.elapsed()));
     }
@@ -817,12 +822,17 @@ impl CallbackState {
         flags: u32,
         extra_info: usize,
     ) -> bool {
+        if is_other_programs_release(flags, extra_info) {
+            let virtual_key = sided_virtual_key(virtual_key, scan_code, flags);
+            self.end_presses_released_by_another_program(virtual_key);
+            return false;
+        }
         let decoded = decode_keyboard(message, virtual_key, scan_code, flags, extra_info);
         match decoded {
             DecodedInput::Event(CaptureEvent::Key { usage, pressed, .. }) => {
                 self.held_virtual_keys[usize::from(usage.0)] = pressed.then_some(virtual_key);
             }
-            DecodedInput::Unsupported if flags & 0x80 != 0 => {
+            DecodedInput::Unsupported if flags & LLKHF_UP != 0 => {
                 // Recover only a physical release with one known press. Enter and keypad Enter
                 // can share a virtual key, so an ambiguous release must still stop safely.
                 let mut held = self
@@ -840,21 +850,40 @@ impl CallbackState {
                     {
                         return self.decoded(DecodedInput::Malformed);
                     }
-                    self.held_virtual_keys[usage] = None;
                     self.ignored.recovered_releases =
                         self.ignored.recovered_releases.saturating_add(1);
-                    return self.event(CaptureEvent::Key {
-                        usage: monhop_core::HidUsage(usage as u16),
-                        pressed: false,
-                        repeat: false,
-                        modifiers: monhop_core::ModifierState(0),
-                    });
+                    return self.end_held_press(usage);
                 }
             }
             DecodedInput::Unsupported => self.mark_unsupported_press(virtual_key),
             _ => {}
         }
         self.decoded(decoded)
+    }
+
+    /// Ends `usage`'s press, whose physical release never reached the hook.
+    fn end_held_press(&mut self, usage: usize) -> bool {
+        self.held_virtual_keys[usage] = None;
+        self.event(CaptureEvent::Key {
+            usage: monhop_core::HidUsage(usage as u16),
+            pressed: false,
+            repeat: false,
+            modifiers: monhop_core::ModifierState(0),
+        })
+    }
+
+    /// Windows reads a key up once another program's injected release passes, as when an earlier
+    /// hook swaps the physical release for its own. Held on, the press would cross with the pointer.
+    fn end_presses_released_by_another_program(&mut self, virtual_key: u32) {
+        while let Some(usage) = self
+            .held_virtual_keys
+            .iter()
+            .position(|key| *key == Some(virtual_key))
+        {
+            self.ignored.released_by_other_programs =
+                self.ignored.released_by_other_programs.saturating_add(1);
+            self.end_held_press(usage);
+        }
     }
 
     fn mark_unsupported_press(&mut self, virtual_key: u32) {
@@ -1339,7 +1368,20 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
         // SAFETY: Windows supplies KBDLLHOOKSTRUCT for a nonnegative low-level hook callback.
         let key = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
         if is_injected_keyboard(key.flags, key.dwExtraInfo) {
-            // SAFETY: injected input is never admitted or borrowed from callback-local state.
+            // Injected input always passes and is never admitted. Only another program's release
+            // reaches callback state, never re-entrantly, as MonHop's own injections arrive.
+            if is_other_programs_release(key.flags, key.dwExtraInfo) && callback_is_idle() {
+                with_callback(|state| {
+                    state.keyboard(
+                        wparam as u32,
+                        key.vkCode,
+                        key.scanCode,
+                        key.flags,
+                        key.dwExtraInfo,
+                    )
+                });
+            }
+            // SAFETY: chaining uses the original hook arguments.
             return unsafe { CallNextHookEx(ptr::null_mut(), code, wparam, lparam) };
         }
         if with_callback(|state| {
@@ -1391,6 +1433,32 @@ unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) 
 
 fn is_injected_keyboard(flags: u32, extra_info: usize) -> bool {
     flags & KEYBOARD_INJECTED_FLAGS != 0 || extra_info == MONHOP_INJECTED_MARKER
+}
+
+/// An injected key release from another program; MonHop's own carry its marker.
+fn is_other_programs_release(flags: u32, extra_info: usize) -> bool {
+    flags & LLKHF_UP != 0
+        && flags & KEYBOARD_INJECTED_FLAGS != 0
+        && extra_info != MONHOP_INJECTED_MARKER
+}
+
+/// The left or right key Windows takes a generic Shift, Ctrl or Alt to mean; others are unchanged.
+fn sided_virtual_key(virtual_key: u32, scan_code: u32, flags: u32) -> u32 {
+    let extended = flags & LLKHF_EXTENDED != 0;
+    let (left, right, is_right) = match u16::try_from(virtual_key) {
+        Ok(VK_SHIFT) => (VK_LSHIFT, VK_RSHIFT, scan_code == RIGHT_SHIFT_MAKE_CODE),
+        Ok(VK_CONTROL) => (VK_LCONTROL, VK_RCONTROL, extended),
+        Ok(VK_MENU) => (VK_LMENU, VK_RMENU, extended),
+        _ => return virtual_key,
+    };
+    u32::from(if is_right { right } else { left })
+}
+
+/// Whether no callback holds the state, so borrowing it cannot latch a re-entry failure.
+fn callback_is_idle() -> bool {
+    CALLBACK
+        .try_with(|slot| slot.try_borrow_mut().is_ok())
+        .unwrap_or(false)
 }
 
 fn is_injected_mouse(flags: u32, extra_info: usize) -> bool {
@@ -2913,20 +2981,177 @@ mod tests {
     }
 
     #[test]
-    fn injected_releases_cannot_clear_a_physical_press() {
+    fn monhops_own_injected_release_cannot_clear_a_physical_press() {
         let (mut state, mut consumer) = callback_fixture();
         assert!(!state.keyboard(WM_KEYDOWN, 0x41, 0x1e, 0, 0));
         consumer.try_pop().unwrap();
-        for (flags, marker) in [(0x90, 0), (0x82, 0), (0x80, MONHOP_INJECTED_MARKER)] {
-            assert!(!state.keyboard(WM_KEYUP, 0x41, 0, flags, marker));
+        for flags in [0x80, 0x90] {
+            assert!(!state.keyboard(WM_KEYUP, 0x41, 0, flags, MONHOP_INJECTED_MARKER));
             assert_eq!(state.held_virtual_keys[4], Some(0x41));
             assert!(consumer.try_pop().unwrap().is_none());
         }
         assert_eq!(state.ignored.recovered_releases, 0);
+        assert_eq!(state.ignored.released_by_other_programs, 0);
         assert_eq!(state.ignored.unsupported_events, 0);
         assert!(!state.keyboard(WM_KEYUP, 0x41, 0, 0x80, 0));
         assert_eq!(state.ignored.recovered_releases, 1);
         assert!(state.held_virtual_keys.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn another_programs_injected_release_ends_the_physical_press_it_releases() {
+        for flags in [0x90, 0x82] {
+            let (mut state, mut consumer) = callback_fixture();
+            assert!(!state.keyboard(WM_KEYDOWN, 0x41, 0x1e, 0, 0));
+            consumer.try_pop().unwrap();
+            assert!(!state.keyboard(WM_KEYDOWN, 0x41, 0, flags & !0x80, 0));
+            assert!(
+                consumer.try_pop().unwrap().is_none(),
+                "an injected press is never admitted"
+            );
+            assert!(!state.keyboard(WM_KEYUP, 0x42, 0, flags, 0));
+            assert!(
+                consumer.try_pop().unwrap().is_none(),
+                "nor a release of a key not held"
+            );
+
+            assert!(!state.keyboard(WM_KEYUP, 0x41, 0, flags, 0));
+            assert!(matches!(
+                consumer.try_pop().unwrap(),
+                Some(CaptureEvent::Key {
+                    usage: monhop_core::HidUsage(0x04),
+                    pressed: false,
+                    ..
+                })
+            ));
+            assert!(state.held_virtual_keys.iter().all(Option::is_none));
+            assert_eq!(state.ignored.released_by_other_programs, 1);
+
+            assert!(!state.keyboard(WM_KEYUP, 0x41, 0x1e, 0x80, 0));
+            assert!(
+                consumer.try_pop().unwrap().is_none(),
+                "the physical release that follows changes nothing"
+            );
+            assert_eq!(state.ignored.recovered_releases, 0);
+            assert_eq!(state.shared.stop.reason(), None);
+        }
+    }
+
+    #[test]
+    fn another_programs_generic_modifier_release_ends_only_the_side_windows_takes_it_for() {
+        // (physical vk, scan, flags, usage) for the left then right key, and a generic release's
+        // (vk, scan, flags) that Windows takes for the left then right key.
+        let keys = [
+            (
+                [(0xa0, 0x2a, 0, 0xe1), (0xa1, 0x36, 0, 0xe5)],
+                [(0x10, 0x2a, 0x90), (0x10, 0x36, 0x90)],
+            ),
+            (
+                [(0xa2, 0x1d, 0, 0xe0), (0xa3, 0x1d, 1, 0xe4)],
+                [(0x11, 0, 0x90), (0x11, 0, 0x91)],
+            ),
+            (
+                [(0xa4, 0x38, 0, 0xe2), (0xa5, 0x38, 1, 0xe6)],
+                [(0x12, 0, 0x90), (0x12, 0, 0x91)],
+            ),
+        ];
+        for (sides, releases) in keys {
+            for side in 0..2 {
+                let (vk, scan, flags, usage) = sides[side];
+                let (mut state, mut consumer) = callback_fixture();
+                assert!(!state.keyboard(WM_KEYDOWN, vk, scan, flags, 0));
+                consumer.try_pop().unwrap();
+                let (generic, scan, flags) = releases[1 - side];
+                assert!(!state.keyboard(WM_KEYUP, generic, scan, flags, 0));
+                assert!(
+                    consumer.try_pop().unwrap().is_none(),
+                    "the other side stays held"
+                );
+                let (generic, scan, flags) = releases[side];
+                assert!(!state.keyboard(WM_KEYUP, generic, scan, flags, 0));
+                assert!(matches!(
+                    consumer.try_pop().unwrap(),
+                    Some(CaptureEvent::Key { usage: monhop_core::HidUsage(u), pressed: false, .. })
+                        if u == usage
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn another_programs_release_inside_a_callback_is_left_without_a_failure() {
+        let (mut state, mut consumer) = callback_fixture();
+        assert!(!state.keyboard(WM_KEYDOWN, 0x5b, 0x5b, 0x01, 0));
+        consumer.try_pop().unwrap();
+        let stop = state.shared.stop.clone();
+        let _guard = install_callback(state);
+        let release = KBDLLHOOKSTRUCT {
+            vkCode: 0x5b,
+            scanCode: 0,
+            flags: LLKHF_UP | LLKHF_INJECTED,
+            time: 0,
+            dwExtraInfo: 0x5746_4d4c,
+        };
+        // SAFETY: the record outlives each call, as Windows' own does.
+        let hook = || unsafe {
+            keyboard_hook(
+                0,
+                WM_KEYUP as WPARAM,
+                std::ptr::from_ref(&release) as LPARAM,
+            )
+        };
+        assert!(!with_callback(|_| {
+            hook();
+            false
+        }));
+        assert_eq!(CALLBACK_FAILURE.get(), None);
+        assert_eq!(stop.reason(), None);
+        assert!(consumer.try_pop().unwrap().is_none());
+
+        hook();
+        assert!(matches!(
+            consumer.try_pop().unwrap(),
+            Some(CaptureEvent::Key {
+                usage: monhop_core::HidUsage(0xe3),
+                pressed: false,
+                ..
+            })
+        ));
+        assert_eq!(stop.reason(), None);
+    }
+
+    #[test]
+    fn a_hotkey_hook_that_swaps_the_windows_key_release_for_its_own_leaves_nothing_held() {
+        // Recorded with a dictation hotkey of Left Ctrl + Left Windows whose hook runs before
+        // MonHop's: it swallows the physical Windows release and injects Ctrl, Windows up, Ctrl up.
+        const OTHER_PROGRAM: usize = 0x5746_4d4c;
+        let (mut state, mut consumer) = callback_fixture();
+        state.publish_route(1, true).unwrap();
+        consumer.try_pop().unwrap();
+        state
+            .lease
+            .renew(1, Duration::ZERO, MAX_SUPPRESSION_TTL)
+            .unwrap();
+        assert!(state.keyboard(WM_KEYDOWN, 0xa2, 0x1d, 0, 0));
+        assert!(state.keyboard(WM_KEYDOWN, 0x5b, 0x5b, 0x01, 0));
+        assert!(!state.keyboard(WM_KEYDOWN, 0xa2, 0, 0x10, OTHER_PROGRAM));
+        assert!(!state.keyboard(WM_KEYUP, 0x5b, 0, 0x90, OTHER_PROGRAM));
+        assert!(!state.keyboard(WM_KEYUP, 0xa2, 0, 0x90, OTHER_PROGRAM));
+        assert!(!state.keyboard(WM_KEYUP, 0xa2, 0x1d, 0x80, 0));
+
+        let keys: Vec<_> = std::iter::from_fn(|| consumer.try_pop().unwrap())
+            .filter_map(|event| match event {
+                CaptureEvent::Key { usage, pressed, .. } => Some((usage.0, pressed)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            keys,
+            [(0xe0, true), (0xe3, true), (0xe3, false), (0xe0, false)]
+        );
+        assert!(state.held_virtual_keys.iter().all(Option::is_none));
+        assert!(!state.physical.has_suppressed_presses());
+        assert_eq!(state.ignored.released_by_other_programs, 2);
     }
 
     #[test]

@@ -4,6 +4,10 @@ All notable changes to MonHop are recorded here. The format follows Keep a Chang
 
 ## [Unreleased]
 
+### Fixed
+
+- A Windows key no longer stays held after a keyboard shortcut from another app, such as a dictation app's Ctrl + Windows hotkey. Some apps swallow the key's release and send their own copy, and MonHop ignored that copy, so it kept the Windows key down for the rest of the session. On a Mac that key acts as Control, so every left click became a right click and typed keys became Control shortcuts, and back on the PC typed keys became Windows shortcuts. MonHop now treats another app's release as the key coming up, as Windows does. Only the Windows PC needs this version.
+
 ## [0.2.24] - 2026-11-26
 
 ### Fixed
