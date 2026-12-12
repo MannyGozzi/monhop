@@ -1114,7 +1114,7 @@ fn apply_control_with(
         }
         if let CaptureCommand::LocalAt(position) = command {
             // SendInput can dispatch physical hooks synchronously. Never hold CALLBACK across it.
-            place(position)?;
+            place(position).map_err(|error| control_step_failed("placing the cursor", error))?;
         }
         let target = match command {
             CaptureCommand::ActivateRemote { .. } => Some(true),
@@ -1122,7 +1122,8 @@ fn apply_control_with(
             _ => None,
         };
         if let Some(remote) = target {
-            apply_handoff(&shared, remote, &mut transfer)?;
+            apply_handoff(&shared, remote, &mut transfer)
+                .map_err(|error| control_step_failed("handing held input over", error))?;
         }
         check_control_live(&shared)?;
         control_state(|state| {
@@ -1142,6 +1143,7 @@ fn apply_control_with(
                 }
             }
         })
+        .map_err(|error| control_step_failed("switching the input route", error))
     })();
     if let Err(error) = result {
         shared.stop.stop(stop_reason(error));
@@ -1215,6 +1217,14 @@ fn apply_handoff(
         })?;
     }
     Err(NativeCaptureError::Stopped(StopReason::NativeFailure))
+}
+
+/// Names the control step behind a failure, which the stop reason alone cannot tell apart.
+fn control_step_failed(step: &'static str, error: NativeCaptureError) -> NativeCaptureError {
+    if error != NativeCaptureError::Stopped(StopReason::Requested) {
+        log::warn!("native capture control failed while {step}: {error:?}");
+    }
+    error
 }
 
 fn stop_reason(error: NativeCaptureError) -> StopReason {
@@ -1295,10 +1305,12 @@ fn button_transfer_input(button: MouseButton, pressed: bool) -> INPUT {
 
 fn place_local_cursor(position: Point) -> Result<(), NativeCaptureError> {
     if !ordinary_desktop_is_active() {
-        return Err(NativeCaptureError::Stopped(StopReason::NativeFailure));
+        return Err(NativeCaptureError::DesktopUnavailable);
     }
-    let displays = crate::enumerate_displays(monhop_core::DeviceId([0; 16]))
-        .map_err(|_| NativeCaptureError::Stopped(StopReason::NativeFailure))?;
+    let displays = crate::enumerate_displays(monhop_core::DeviceId([0; 16])).map_err(|error| {
+        log::warn!("native capture could not list displays: {error:?}");
+        NativeCaptureError::Stopped(StopReason::NativeFailure)
+    })?;
     if !position.is_finite()
         || !displays
             .iter()
