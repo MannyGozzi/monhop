@@ -41,7 +41,30 @@ export function initialPairingState() {
     codeShownAt: null,
     message: "",
     view: null,
+    // The selected network as pairing may open on it now (its whole context, or none while the
+    // open gate is shut), and the one pairing last opened on; Show and Enter need them equal.
+    network: null,
+    openedOn: null,
   };
+}
+
+export function withPairingNetwork(state, network) {
+  const selected = network || null;
+  return state.network === selected ? state : { ...state, network: selected };
+}
+
+// Records where an open answered; a failed open leaves pairing opened nowhere until it opens again.
+export function openedPairingOn(state, network) {
+  return { ...state, openedOn: network || null };
+}
+
+// An open answered when it reached the identity, whether or not one exists yet.
+export function openAnswered(state) {
+  return ["ready", "identity-missing"].includes(state.view?.phase);
+}
+
+export function onSelectedNetwork(state) {
+  return Boolean(state.network) && state.network === state.openedOn;
 }
 
 export function applyPairingView(state, value, now = Date.now()) {
@@ -130,11 +153,24 @@ export function pairingProgress(view) {
 }
 
 export function canStartPairing(state) {
-  return IDLE_PHASES.has(state.view?.phase) && !state.view.busy;
+  return onSelectedNetwork(state) && IDLE_PHASES.has(state.view?.phase) && !state.view.busy;
+}
+
+// New code spends the code on screen for a fresh one, on the same network.
+export function canShowPairingCode(state) {
+  return canStartPairing(state) || (onSelectedNetwork(state) && state.view?.phase === "showing");
 }
 
 export function canSubmitPairingCode(state) {
   return canStartPairing(state) && codeSymbols(state.entry).length === CODE_LENGTH;
+}
+
+// The field already shows each keystroke, so only a cleared error or a Connect change redraws.
+export function entryEditRedraws(before, after) {
+  return (
+    before.entryError !== after.entryError ||
+    canSubmitPairingCode(before) !== canSubmitPairingCode(after)
+  );
 }
 
 export function isBusyPairing(state) {
@@ -144,6 +180,38 @@ export function isBusyPairing(state) {
 // A code on screen or a handshake under way; leaving the exchange cancels it.
 export function isPairingAttemptLive(state) {
   return ["showing", "connecting", "verifying", "saving"].includes(state.view?.phase);
+}
+
+// The commands that start an attempt; native Show starts its job before it answers.
+const ATTEMPT_STARTS = new Set(["pairing_show_code", "pairing_enter_code"]);
+
+// Leaving the exchange abandons it: a live attempt is cancelled now, and one whose start is still
+// on its way is cancelled the moment that start answers, since the last reported phase predates it.
+export function leavePairingPlan({ pending, operation, live }) {
+  if (pending && ATTEMPT_STARTS.has(operation)) return "after-start";
+  return live ? "cancel" : "none";
+}
+
+export function startsAttempt(command) {
+  return ATTEMPT_STARTS.has(command);
+}
+
+// Once a command settles: a start the user walked away from is cancelled, by the command it was
+// owed to, and anything that may still run is read again, even after a rejected command.
+export function settlePairingCommand({ generation, cancelOwedBy, state }) {
+  const live = isBusyPairing(state);
+  const cancel = live && cancelOwedBy === generation;
+  return { cancel, poll: live && !cancel };
+}
+
+export const PAIRING_POLL_MS = 500;
+const PAIRING_POLL_MAX_MS = 8000;
+
+// A live attempt keeps being read after a failed read, backing off, so one failure never strands
+// the window on a phase the native side has already left.
+export function pairingPollDelay(failures) {
+  const doubled = PAIRING_POLL_MS * 2 ** Math.min(Math.max(failures, 0), 8);
+  return Math.min(doubled, PAIRING_POLL_MAX_MS);
 }
 
 // --- the short code ---------------------------------------------------------------------------

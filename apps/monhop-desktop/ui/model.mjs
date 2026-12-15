@@ -338,6 +338,12 @@ export function interfaceAuthorizationGate(item) {
   };
 }
 
+// Dismiss takes what an action reported and the failure it marked; a check's own errors stay
+// until a check passes, under their retry.
+export function dismissMessages(state) {
+  return { ...state, messages: [], actionFailed: false };
+}
+
 export function errorMessages(state) {
   const snapshotErrors = state.snapshot?.errors ?? [];
   return [...snapshotErrors, ...state.messages].filter(Boolean);

@@ -445,10 +445,17 @@ test("a monitor reporting another product code on each input still pairs by vend
     sharedMonitors(peer, local).map((p) => [p.monitor, p.local.id, p.peer.id]),
     [["10ac-d0e5-30305455", "4", "2"]],
   );
-  // A placeholder serial, another serial, another name or another vendor is another monitor.
+  // A placeholder serial names only the model, even when both computers report the same one.
+  for (const serial of ["00000000", "01010101"])
+    assert.deepEqual(
+      sharedMonitors(
+        [local[0], dell("2", "d0e5", { monitor: `10ac-d0e5-${serial}` })],
+        [peer[0], dell("4", "d0e6", { monitor: `10ac-d0e6-${serial}` })],
+      ),
+      [],
+    );
+  // Another serial, another name or another vendor is another monitor.
   for (const other of [
-    dell("4", "d0e6", { monitor: "10ac-d0e6-00000000" }),
-    dell("4", "d0e6", { monitor: "10ac-d0e6-01010101" }),
     dell("4", "d0e6", { monitor: "10ac-d0e6-30305456" }),
     dell("4", "d0e6", { name: "S2721DGF" }),
     dell("4", "d0e6", { monitor: "1e6d-d0e6-30305455" }),
@@ -463,6 +470,86 @@ test("a monitor reporting another product code on each input still pairs by vend
     sharedMonitors(local, exact).map((p) => [p.local.id, p.peer.id]),
     [["2", "7"]],
   );
+});
+
+const inputDell = (id, product, extra = {}) => ({
+  ...monitor(id, 100, 0, 100, 100),
+  name: "S2719DGF",
+  monitor: `10ac-${product}-30305455`,
+  ...extra,
+});
+const sharedIds = (members) =>
+  sharedMonitorsAcross(members).map(({ monitor: key, copies }) => [
+    key,
+    copies.map((copy) => copy.display.id),
+  ]);
+const assertUniqueMonitors = (members) => {
+  const keys = sharedMonitorsAcross(members).map((entry) => entry.monitor);
+  assert.equal(new Set(keys).size, keys.length, `monitor ids repeat: ${keys}`);
+};
+
+test("a copy on another input joins the exact pair its vendor, serial and name all match", () => {
+  const members = (products) =>
+    products.map((product, index) => ({
+      key: index ? `c${index + 1}` : "local",
+      displays: [
+        monitor(`${index * 2 + 1}`, 0, 0, 100, 100, true),
+        inputDell(`${index * 2 + 2}`, product),
+      ],
+    }));
+  assert.deepEqual(sharedIds(members(["d0e5", "d0e5", "d0e6"])), [
+    ["10ac-d0e5-30305455", ["2", "4", "6"]],
+  ]);
+  // Copies stay in member order wherever the odd input sits.
+  assert.deepEqual(sharedIds(members(["d0e6", "d0e5", "d0e5"])), [
+    ["10ac-d0e5-30305455", ["2", "4", "6"]],
+  ]);
+  assert.deepEqual(hiddenDisplaysAcross(members(["d0e6", "d0e5", "d0e5"])), ["4", "6"]);
+  // Two exact pairs it matches leave it unclear which one it belongs to.
+  const two = members(["d0e5", "d0e5", "d0e6", "d0e6", "d0e7"]);
+  assert.deepEqual(sharedIds(two), [
+    ["10ac-d0e5-30305455", ["2", "4"]],
+    ["10ac-d0e6-30305455", ["6", "8"]],
+  ]);
+  // A pair whose copies disagree on the name is not that monitor for certain.
+  const renamed = members(["d0e5", "d0e5", "d0e6"]);
+  renamed[1].displays[1] = inputDell("4", "d0e5", { name: "DELL S2719DGF" });
+  assert.deepEqual(sharedIds(renamed), [["10ac-d0e5-30305455", ["2", "4"]]]);
+  // A member of the pair showing that identity twice leaves which of its displays matches unclear.
+  const doubled = members(["d0e5", "d0e5", "d0e7"]);
+  doubled[0].displays.push(inputDell("9", "d0e6", { origin: [200, 0] }));
+  assert.deepEqual(sharedIds(doubled), [["10ac-d0e5-30305455", ["2", "4"]]]);
+  assert.deepEqual(hiddenDisplaysAcross(doubled), ["4"]);
+  // A member of the pair with a second input's copy of it cannot add that one too.
+  const twice = members(["d0e5", "d0e5"]);
+  twice[1].displays.push(inputDell("9", "d0e6", { origin: [200, 0] }));
+  assert.deepEqual(sharedIds(twice), [["10ac-d0e5-30305455", ["2", "4"]]]);
+  for (const list of [members(["d0e5", "d0e5", "d0e6"]), two, renamed, doubled, twice])
+    assertUniqueMonitors(list);
+});
+
+test("a display whose exact key repeats on its own computer never pairs loosely either", () => {
+  // Two displays reporting one EDID on the Mac, each matching a copy elsewhere only by name.
+  const members = [
+    {
+      key: "local",
+      displays: [
+        monitor("1", 0, 0, 100, 100, true),
+        inputDell("2", "d0e5"),
+        inputDell("3", "d0e5", { name: "S2719DGF (2)", origin: [200, 0] }),
+      ],
+    },
+    { key: "c2", displays: [monitor("4", 0, 0, 100, 100, true), inputDell("5", "d0e6")] },
+    {
+      key: "c3",
+      displays: [
+        monitor("6", 0, 0, 100, 100, true),
+        inputDell("7", "d0e7", { name: "S2719DGF (2)" }),
+      ],
+    },
+  ];
+  assertUniqueMonitors(members);
+  assert.deepEqual(sharedIds(members), []);
 });
 
 test("a monitor cabled to both computers is drawn once, on the peer's copy unless marked otherwise", () => {
@@ -516,7 +603,7 @@ test("a monitor cabled to both computers is drawn once, on the peer's copy unles
   assert.equal(drawnGroups.local.width, 200);
 });
 
-test("a stored layout lists what it left out, and an older one shows the copy it used through its links", () => {
+test("a stored layout lists what it left out, and an older one shows the copies its links use", () => {
   const { local, peer } = shared();
   assert.deepEqual(
     hiddenFromLayout(
@@ -542,7 +629,9 @@ test("a stored layout lists what it left out, and an older one shows the copy it
     "4",
   ]);
   assert.deepEqual(hiddenFromLayout({ links: [link("1", "3")] }, local, peer), ["4"]);
-  assert.deepEqual(hiddenFromLayout({ links: [link("2", "4")] }, local, peer), ["4"]);
+  // Links on both copies leave which computer shows it open, so neither copy leaves.
+  assert.deepEqual(hiddenFromLayout({ links: [link("2", "4")] }, local, peer), []);
+  assert.deepEqual(hiddenFromLayout({ links: [link("1", "4"), link("2", "3")] }, local, peer), []);
   // An unrelated field on the layout object is simply ignored.
   assert.deepEqual(hiddenFromLayout({ extra: "ignored", links: [link("1", "3")] }, local, peer), [
     "4",

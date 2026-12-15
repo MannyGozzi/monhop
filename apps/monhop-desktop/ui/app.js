@@ -2,6 +2,7 @@ import {
   applySnapshot,
   autoSelectInterface,
   canSelectInterface,
+  dismissMessages,
   errorMessages,
   initialState,
   nativeCheckState,
@@ -13,18 +14,25 @@ import {
 } from "./model.mjs";
 import {
   applyPairingView,
-  canStartPairing,
+  canShowPairingCode,
   canSubmitPairingCode,
   choosePairingMode as withPairingMode,
   codeTimeLeft,
   editPairingEntry,
+  entryEditRedraws,
   failPairingEntry,
   initialPairingState,
   isBusyPairing,
   isPairingAttemptLive,
+  leavePairingPlan,
+  openedPairingOn,
   pairingFailure,
+  pairingPollDelay,
   pairingStep,
   platformLabel,
+  settlePairingCommand,
+  openAnswered,
+  withPairingNetwork,
 } from "./pairing-model.mjs";
 import {
   COUNTDOWN_TEXT_ID,
@@ -35,18 +43,28 @@ import {
 import {
   applySharingView,
   arrangementByName,
+  arrangementsFor,
+  arrangementsListed,
+  arrangementsScope,
+  forgetThrough,
+  linkedMembers,
   beginPending,
   canApplySetup,
   canEditLayout,
   canLoadArrangement,
   canSaveArrangement,
   failPending,
+  failSavedList,
+  failSharingPoll,
+  initialSavedList,
   initialSharingState,
   initializeArrangement,
   isActionBusy,
+  isArrangement,
   isBusySharing,
   isConnected,
   isCurrentPending,
+  isCurrentRead,
   isEditingLayout,
   isLinkActive,
   isSessionActive,
@@ -56,11 +74,16 @@ import {
   normalizeSharingView,
   resetArrangement as resetSharingArrangement,
   sameSharingView,
+  savedListEdit,
+  savedListRead,
+  savedListStale,
   setArrangement,
   setArrangements,
+  staleArrangements,
   setDisplayInUse,
   setMonitorSide,
   settlePending,
+  settleSavedList,
   shouldPollSharing,
 } from "./sharing-model.mjs";
 import {
@@ -105,6 +128,7 @@ import {
   keepForgetListed,
   loadGate,
   pressForget,
+  renameEditAfter,
   resolveEnabledList,
 } from "./computer-card-model.mjs";
 import { clipboardContext, invokeSetComputerEnabled, pollFingerprint } from "./app-actions.mjs";
@@ -168,10 +192,11 @@ import {
   nativeError,
   phaseLoops,
   reducedMotion,
+  refocusTarget,
   setLabel,
   turnGlyph,
 } from "./dom.mjs";
-import { canCheck, canInstall, normalizeUpdatesView } from "./updates-model.mjs";
+import { canCheck, canInstall, normalizeUpdatesView, withSharingActive } from "./updates-model.mjs";
 import { normalizeAutostartView } from "./autostart-model.mjs";
 import { islandContext, normalizeIslandView } from "./island-model.mjs";
 import {
@@ -181,7 +206,7 @@ import {
   hoppingWarning,
 } from "./airdrop-model.mjs";
 import { localInspector } from "./screen-ready.mjs";
-import { computerInspector } from "./computer-card.mjs";
+import { computerInspector, forgetComputerMotion, forgetLayoutRows } from "./computer-card.mjs";
 import { banner, captureCanvas, renderCanvas, settleCanvas } from "./screen-displays.mjs";
 import { renderSettings, showSettingsPage } from "./screen-settings.mjs";
 import { renderSidebar } from "./sidebar.mjs";
@@ -196,7 +221,6 @@ document.documentElement.dataset.platform = platform;
 
 const SHARING_POLL_MS = 1000;
 const THEMES = new Set(["system", "light", "dark"]);
-const PAIRING_POLL_MS = 500;
 const PAIRING_COUNTDOWN_TICK_MS = 250;
 const LIST_UNREADABLE = "The computer list was not recognized.";
 
@@ -207,6 +231,10 @@ let pairingPending = false;
 let pairingOperation = null;
 let pairingPollingAllowed = false;
 let pairingPollTimer = null;
+let pairingPollFailures = 0;
+// Left while a Show or Enter was still starting: that attempt is cancelled as soon as it answers.
+// The generation of the start that must be cancelled once it answers, since the user left it.
+let pairingCancelOwed = null;
 let pairedKey = null;
 // A pairing this session finished keeps its match badge on screen until the user moves on.
 let pairingResultShown = false;
@@ -235,6 +263,9 @@ let theme = "system";
 let themePending = false;
 let dimmingRequest = 0;
 let dimPreview = null;
+// A darkness drag previewed a level that no change has saved yet.
+let dimPreviewUnsaved = false;
+// A slider mid-drag keeps its Settings page; the other panes still render.
 let sliderDrag = false;
 let renderAfterDrag = false;
 // The sidebar row the user picked; null follows the default. The harness may start on any row.
@@ -271,6 +302,11 @@ let localNetworkOpen = false;
 // The selection the inspector last drew, when that changed, and what it showed before, fading out.
 let inspectorChange = null;
 let updates = normalizeUpdatesView(null);
+// When the updates view and the sharing view in hand were asked for, so the newer says whether
+// sharing runs; a reply that arrives late keeps the time it was asked.
+let readSequence = 0;
+let updatesReadAt = 0;
+let sharingReadAt = 0;
 let updatesPending = false;
 let autostart = normalizeAutostartView(null);
 let autostartPending = false;
@@ -300,10 +336,18 @@ let renamePending = null;
 let forgetConfirmed = null;
 let snapshotCheck = { pending: false, automaticFailed: false, freshness: "Not checked yet." };
 let refreshAfterReturn = false;
-let autoPairingContexts = new Set();
+// The network context pairing was last opened for.
+let pairingOpenedKey = null;
 let arrangementView = null;
-let arrangementsRevision = null;
-let arrangementsRetry = { at: 0, delay: 0 };
+// A render owed to something the user did not just do, drawn once in the next frame; frames wait
+// while the window is hidden, so it is drawn once on return.
+let renderFrame = null;
+// Settings has finished fading over the canvas, which is not drawn again until Settings leaves.
+let canvasCovered = false;
+// The connected editor's saved arrangements: which revision they were read for and the one retry.
+let savedList = initialSavedList();
+let savedListRetry = null;
+let savedListFailure = "";
 
 const nodes = {
   studio: document.querySelector("#studio"),
@@ -409,6 +453,17 @@ function showInspector() {
   inspectorDismissed = false;
   render();
 }
+// Once Settings has faded over it the canvas stops drawing and its loops hold still; it draws again,
+// up to date, in the render that takes Settings away.
+function coverCanvas(covered) {
+  canvasCovered = covered;
+  nodes.studio.toggleAttribute("data-canvas-covered", covered);
+}
+nodes.canvasPane.addEventListener("transitionend", (event) => {
+  if (event.target === nodes.canvasPane && event.propertyName === "opacity")
+    coverCanvas(nodes.studio.dataset.view === "settings");
+});
+
 // The inspector turns into a sheet, or back, as the window crosses the overlay width.
 window.addEventListener("resize", () => {
   if (nodes.inspector.dataset.mode !== presentInspector(inspectorKind(currentSelection())).mode)
@@ -489,10 +544,12 @@ document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "hidden") {
     refreshAfterReturn = true;
     markWindowIdle(true);
+    syncPairingCountdown();
     return;
   }
   if (document.visibilityState === "visible") {
     markWindowIdle(false);
+    syncPairingCountdown();
     onReturn();
   }
 });
@@ -626,6 +683,7 @@ function enterSelection(previous, next) {
     leavePairing();
   if (next.kind === "computer") void loadComputers();
   if (next.kind === "settings") {
+    void refreshSharingStatus();
     void loadUpdatesStatus();
     void loadAutostartStatus();
     if (platform === "macos") void loadIslandStatus();
@@ -640,7 +698,13 @@ function enterSelection(previous, next) {
 function leavePairing() {
   pairingResultShown = false;
   pairing = withPairingMode(pairing, null);
-  if (isPairingAttemptLive(pairing)) void cancelPairing();
+  const plan = leavePairingPlan({
+    pending: pairingPending,
+    operation: pairingOperation,
+    live: isPairingAttemptLive(pairing),
+  });
+  if (plan === "after-start") pairingCancelOwed = pairingGeneration;
+  if (plan === "cancel") void cancelPairing();
 }
 
 // ---------- render ----------
@@ -650,6 +714,7 @@ function captureInteraction() {
   const focused =
     active?.id || active?.dataset.focusKey
       ? {
+          node: active,
           id: active.dataset.focusKey ? null : active.id || null,
           focusKey: active.dataset.focusKey || null,
           start: typeof active.selectionStart === "number" ? active.selectionStart : null,
@@ -666,11 +731,7 @@ function restoreInteraction(interaction, { resetInspector }) {
   });
   if (resetInspector) nodes.inspectorScroll.scrollTop = 0;
   if (!interaction.focused) return;
-  const focused = interaction.focused.id
-    ? document.getElementById(interaction.focused.id)
-    : [...document.querySelectorAll("[data-focus-key]")].find(
-        (node) => node.dataset.focusKey === interaction.focused.focusKey,
-      );
+  const focused = refocusTarget(interaction.focused);
   // A control inside a pane that closed cannot take focus back; one inside a block that closed
   // goes where that block handed its focus.
   if (!focused || focused.disabled) return;
@@ -820,7 +881,7 @@ function context() {
     swipe: swipeContext(platform, pointerSwitches.swipe.view, pointerSwitches.swipe.pending),
     keyboard: keyboardContext(platform, keyboardSwitch.view, keyboardSwitch.pending),
     pointerSpeed: pointerSpeedContext(platform, pointerSpeed),
-    updates: { view: updates, pending: updatesPending },
+    updates: { view: currentUpdates(), pending: updatesPending },
     autostart: { view: autostart, pending: autostartPending },
     island: islandContext(platform, island, islandPending),
     airdropWarning: airdropWarning(platform, airdrop, selectedInterface(state)),
@@ -915,15 +976,15 @@ function context() {
 }
 
 function render() {
-  // A slider mid-drag must keep its element; the render runs when the pointer lets go.
-  if (sliderDrag) {
-    renderAfterDrag = true;
-    return;
+  if (renderFrame !== null) {
+    window.cancelAnimationFrame(renderFrame);
+    renderFrame = null;
   }
+  pairing = withPairingNetwork(pairing, pairingNetwork());
   // Everything a render measures of the last frame is read here, before anything is written.
   const interaction = captureInteraction();
-  const dims = captureDims(nodes.studio);
-  captureCanvas();
+  const covered = canvasCovered ? nodes.canvasPane : null;
+  const dims = captureDims(nodes.studio, covered);
   // The canvas hands back the same editor across polls; only a view it dropped is torn down.
   const previousArrangementView = arrangementView;
   arrangementView = null;
@@ -944,6 +1005,9 @@ function render() {
   lastActive = activeFingerprint() ?? lastActive;
   const ctx = context();
   const { studio } = ctx;
+  const canvasShown = !canvasCovered || studio.view !== "settings";
+  if (canvasShown) captureCanvas();
+  else arrangementView = previousArrangementView;
   // The editor needs the whole canvas, so a sheet over it steps aside as arranging starts.
   if (studio.arrange.active && nodes.studio.dataset.arranging !== "true") inspectorDismissed = true;
   const selectionChanged = shownSelectionKey !== null && shownSelectionKey !== studio.selectionKey;
@@ -954,12 +1018,14 @@ function render() {
   renderShell(ctx);
   renderToolbar(ctx);
   renderSidebar(nodes, ctx);
-  renderCanvas(nodes, ctx);
+  if (canvasShown) renderCanvas(nodes, ctx);
   renderArrangeHint(ctx);
   renderInspector(ctx);
-  renderSettings(nodes, ctx);
-  followDims(nodes.studio, dims);
-  settleCanvas();
+  // A slider mid-drag must keep its element, so its page is drawn once the pointer lets go.
+  if (sliderDrag) renderAfterDrag = true;
+  else renderSettings(nodes, ctx);
+  followDims(nodes.studio, dims, canvasCovered ? nodes.canvasPane : null);
+  if (canvasShown) settleCanvas();
   phaseLoops();
   restoreInteraction(interaction, { resetInspector: selectionChanged });
   // A control that moved the selection and left with it hands focus to the selected row.
@@ -974,6 +1040,16 @@ function render() {
   syncAirDropRecheck();
 }
 
+// For what the user did not just do (a poll, an event, a background read): one render in the next
+// frame takes every such change since the last one.
+function scheduleRender() {
+  if (renderFrame === null)
+    renderFrame = window.requestAnimationFrame(() => {
+      renderFrame = null;
+      render();
+    });
+}
+
 // Settings takes over the canvas and inspector; it rises in over them, and they come back as it leaves.
 function renderShell({ studio }) {
   const settings = studio.view === "settings";
@@ -981,6 +1057,8 @@ function renderShell({ studio }) {
   nodes.studio.dataset.view = studio.view;
   nodes.sidebarVersion.textContent = updates.currentVersion ? `v${updates.currentVersion}` : "";
   if (was === studio.view) return;
+  // Without a fade there is nothing to wait for; with one, its end covers the canvas.
+  coverCanvas(settings && !motionEnabled());
   if (!settings) handOffFocus(nodes.settingsView, nodes.sidebarSettings);
   nodes.settingsView.inert = !settings;
   nodes.settingsView.dataset.open = String(settings);
@@ -1080,6 +1158,7 @@ function pageAlertNode(ctx) {
     messages.push(pairing.view.message);
   if (pairing.message && !pairingOnScreen) messages.push(pairing.message);
   if (sharing.message && !displaysOnScreen) messages.push(sharing.message);
+  if (sharing.pollMessage) messages.push(sharing.pollMessage);
   if (computersLoadFailure) messages.push(computersLoadFailure);
   const unique = [...new Set(messages.filter(Boolean))];
   if (!unique.length) return null;
@@ -1087,9 +1166,23 @@ function pageAlertNode(ctx) {
     stateMessages.length ||
     computersLoadFailure ||
     pairing.message ||
+    sharing.pollMessage ||
     pairing.view?.phase === "error" ||
     sharing.view?.phase === "error";
   const actions = [];
+  // A check's own errors stay until a check passes, so they offer the check instead of Dismiss.
+  if (state.snapshot?.errors.length)
+    actions.push(
+      iconButton({
+        id: "snapshot-retry",
+        label: "Check this computer again",
+        disabled: snapshotCheck.pending || controlsBusy(),
+        busy: snapshotCheck.pending,
+        size: "sm",
+        variant: "ghost",
+        onClick: refreshSnapshot,
+      }),
+    );
   if (computersLoadFailure)
     actions.push(
       iconButton({
@@ -1102,7 +1195,7 @@ function pageAlertNode(ctx) {
         onClick: loadComputers,
       }),
     );
-  if (stateMessages.length || sharing.message)
+  if (state.messages.length || sharing.message || sharing.pollMessage)
     actions.push(
       iconButton({
         id: "dismiss-alert",
@@ -1111,8 +1204,9 @@ function pageAlertNode(ctx) {
         variant: "ghost",
         size: "sm",
         onClick: () => {
-          state = { ...state, messages: [] };
-          sharing = { ...sharing, message: "" };
+          state = dismissMessages(state);
+          sharing = { ...sharing, message: "", pollMessage: "" };
+          savedListFailure = "";
           render();
         },
       }),
@@ -1638,7 +1732,7 @@ function openPairingOnExplicitEntry() {
       busy: controlsBusy(),
       eligible: pairingOpenGate(state).allowed,
       contextKey,
-      attemptedKeys: autoPairingContexts,
+      openedKey: pairingOpenedKey,
     })
   )
     return;
@@ -1647,16 +1741,33 @@ function openPairingOnExplicitEntry() {
 
 async function openPairing() {
   const contextKey = pairingEntryContext();
-  if (!pairingOpenGate(state).allowed || !contextKey) return;
-  autoPairingContexts = recordPairingOpenContext(autoPairingContexts, contextKey);
+  const interfaceId = state.selectedInterfaceId;
+  if (!pairingOpenGate(state).allowed || !contextKey || !interfaceId) return;
   pairing = withPairingMode(pairing, null);
-  await invokePairing("pairing_open", { interfaceId: state.selectedInterfaceId });
+  await invokePairing("pairing_open", { interfaceId }, openedOn(contextKey));
 }
 
-// The exchange opens on the step that picks a role, reading the identity first when it is closed.
+// Only an open that reached the identity counts; a rejected or failed one is opened nowhere, so the
+// next entry opens again.
+function openedOn(contextKey) {
+  return (answered) => {
+    const opened = answered && openAnswered(pairing);
+    pairingOpenedKey = opened ? recordPairingOpenContext(pairingOpenedKey, contextKey) : null;
+    pairing = openedPairingOn(pairing, opened ? contextKey : null);
+  };
+}
+
+// The network pairing may open on now: the selected one's whole context while the open gate allows.
+function pairingNetwork() {
+  return pairingOpenGate(state).allowed ? pairingEntryContext() : "";
+}
+
+// The exchange opens on the step that picks a role, reading the identity first when it is closed
+// or open on a network the user has since moved away from.
 function enterPairing() {
   pairingResultShown = false;
-  if (!pairing.view || pairing.view.phase === "closed")
+  const elsewhere = !isBusyPairing(pairing) && pairingEntryContext() !== pairingOpenedKey;
+  if (!pairing.view || pairing.view.phase === "closed" || elsewhere)
     return pairingOpenGate(state).allowed ? openPairing() : null;
   if (!isBusyPairing(pairing)) pairing = withPairingMode(pairing, "choose");
   return null;
@@ -1691,8 +1802,9 @@ function dismissPairing() {
 }
 
 async function createPairingIdentity() {
-  if (!pairingOpenGate(state).allowed) return;
-  await invokePairing("pairing_create_identity", { interfaceId: state.selectedInterfaceId });
+  const interfaceId = state.selectedInterfaceId;
+  if (!pairingOpenGate(state).allowed || !interfaceId) return;
+  await invokePairing("pairing_create_identity", { interfaceId }, openedOn(pairingEntryContext()));
 }
 
 // The role switch: Show a code asks for a code (a fresh one once it expired); Enter a code gives
@@ -1714,31 +1826,48 @@ function choosePairingMode(mode) {
 }
 
 function editPairingCode(value) {
+  const before = pairing;
   pairing = editPairingEntry(pairing, value);
-  render();
+  if (entryEditRedraws(before, pairing)) render();
 }
 
 // Also the New code action: showing again burns the code on screen and shows a fresh one.
 async function showPairingCode() {
-  if (pairingPending || !(canStartPairing(pairing) || pairing.view?.phase === "showing")) return;
+  pairing = withPairingNetwork(pairing, pairingNetwork());
+  if (pairingPending || !canShowPairingCode(pairing) || !state.selectedInterfaceId) return;
   pairingPollingAllowed = true;
-  await invokePairing("pairing_show_code");
+  await invokePairing("pairing_show_code", { interfaceId: state.selectedInterfaceId });
 }
 
 async function submitPairingCode() {
-  if (pairingPending || !canSubmitPairingCode(pairing)) return;
+  pairing = withPairingNetwork(pairing, pairingNetwork());
+  if (pairingPending || !canSubmitPairingCode(pairing) || !state.selectedInterfaceId) return;
   pairingPollingAllowed = true;
-  await invokePairing("pairing_enter_code", { code: pairing.entry });
+  await invokePairing("pairing_enter_code", {
+    code: pairing.entry,
+    interfaceId: state.selectedInterfaceId,
+  });
 }
 
 // Cancelling a running attempt unwinds through `stopping`, which the poll follows back to ready.
+// A start still on its way is cancelled once it answers, as leaving does, so its reply is never lost.
 async function cancelPairing() {
   pairing = withPairingMode(pairing, null);
+  const plan = leavePairingPlan({
+    pending: pairingPending,
+    operation: pairingOperation,
+    live: true,
+  });
+  if (plan === "after-start") {
+    pairingCancelOwed = pairingGeneration;
+    render();
+    return;
+  }
   pairingPollingAllowed = true;
   await invokePairing("pairing_cancel");
 }
 
-async function invokePairing(command, payload) {
+async function invokePairing(command, payload, onSettled) {
   if (!core?.invoke) {
     pairing = pairingFailure(pairing, "Open MonHop to pair computers. The browser preview cannot.");
     render();
@@ -1755,8 +1884,7 @@ async function invokePairing(command, payload) {
       payload === undefined ? await core.invoke(command) : await core.invoke(command, payload);
     if (generation !== pairingGeneration) return;
     applyPairingResult(result);
-    if (pairingPollingAllowed && isBusyPairing(pairing)) schedulePairingPoll();
-    else if (!isBusyPairing(pairing)) pairingPollingAllowed = false;
+    onSettled?.(true);
   } catch (error) {
     if (generation !== pairingGeneration) return;
     // A typo or an address off this network is caught before anything is sent; it belongs under
@@ -1765,18 +1893,28 @@ async function invokePairing(command, payload) {
       command === "pairing_enter_code"
         ? failPairingEntry(pairing, nativeError(error))
         : pairingFailure(pairing, nativeError(error));
-    pairingPollingAllowed = false;
+    onSettled?.(false);
   } finally {
     if (generation === pairingGeneration) {
+      const next = settlePairingCommand({
+        generation,
+        cancelOwedBy: pairingCancelOwed,
+        state: pairing,
+      });
+      if (pairingCancelOwed === generation) pairingCancelOwed = null;
       pairingPending = false;
       pairingOperation = null;
-      render();
+      pairingPollingAllowed = next.poll;
+      if (next.poll) schedulePairingPoll();
+      if (next.cancel) void cancelPairing();
+      else render();
       if (command === "pairing_enter_code" && pairing.entryError)
         document.getElementById(PAIRING_CODE_INPUT_ID)?.focus();
     }
   }
 }
 
+// Runs while hidden too: a finished or failed attempt must release the controls it holds.
 function schedulePairingPoll() {
   if (!pairingPollingAllowed || pairingPollTimer || !isBusyPairing(pairing)) return;
   pairingPollTimer = window.setTimeout(async () => {
@@ -1785,33 +1923,39 @@ function schedulePairingPoll() {
     try {
       const result = await core.invoke("pairing_status");
       if (generation !== pairingGeneration) return;
+      pairingPollFailures = 0;
       const before = { pairing, shown: pairingResultShown };
       applyPairingResult(result);
       // A poll that changes nothing leaves the inspector alone, so a press held across it still lands.
-      if (!sameSharingView(before, { pairing, shown: pairingResultShown })) render();
+      if (!sameSharingView(before, { pairing, shown: pairingResultShown })) scheduleRender();
       if (isBusyPairing(pairing)) schedulePairingPoll();
       else pairingPollingAllowed = false;
     } catch (error) {
       if (generation !== pairingGeneration) return;
+      // The attempt may have finished natively, so it is read again rather than left holding the window.
+      pairingPollFailures += 1;
+      const shown = pairing.message;
       pairing = pairingFailure(
         pairing,
         `Could not update the pairing status: ${nativeError(error)}`,
       );
-      pairingPollingAllowed = false;
-      render();
+      if (pairing.message !== shown) scheduleRender();
+      schedulePairingPoll();
     }
-  }, PAIRING_POLL_MS);
+  }, pairingPollDelay(pairingPollFailures));
 }
 
 function stopPairingPoll() {
   if (pairingPollTimer !== null) window.clearTimeout(pairingPollTimer);
   pairingPollTimer = null;
+  pairingPollFailures = 0;
 }
 
 // Between status polls the countdown text ticks on its own, and the code leaves the screen the
-// moment it expires.
+// moment it expires. Hidden, nothing ticks; the next render rebuilds the countdown from the expiry.
 function syncPairingCountdown() {
-  const ticking = pairing.view?.phase === "showing" && codeTimeLeft(pairing.view) > 0;
+  const ticking =
+    pairing.view?.phase === "showing" && codeTimeLeft(pairing.view) > 0 && !document.hidden;
   if (!ticking) {
     if (pairingCountdownTimer !== null) window.clearInterval(pairingCountdownTimer);
     pairingCountdownTimer = null;
@@ -1823,7 +1967,7 @@ function syncPairingCountdown() {
     if (!left) {
       window.clearInterval(pairingCountdownTimer);
       pairingCountdownTimer = null;
-      render();
+      scheduleRender();
       return;
     }
     // Ticks four times a second but reads in whole seconds, so most ticks leave the text alone.
@@ -1864,7 +2008,7 @@ async function loadComputers() {
 // One read, then the one more that any request made meanwhile asked for.
 async function readComputerList() {
   const request = ++computersRequest;
-  render();
+  scheduleRender();
   try {
     // Read before the list, so the list is at least as new as this revision.
     const status = await core.invoke("sharing_status").catch(() => null);
@@ -1879,7 +2023,7 @@ async function readComputerList() {
   }
   const finished = finishComputersLoad(computersLoad);
   computersLoad = finished.load;
-  if (request === computersRequest) render();
+  if (request === computersRequest) scheduleRender();
   if (finished.again) await readComputerList();
 }
 
@@ -1900,6 +2044,9 @@ async function readComputers(command, payload) {
 
 function applyComputers(next, request) {
   if (request !== computersRequest) return;
+  const kept = new Set(next.items.map((item) => item.fingerprint));
+  for (const item of computers.items)
+    if (!kept.has(item.fingerprint)) forgetComputerMotion(item.fingerprint);
   computers = next;
   computersLoadFailure = "";
   if (!state.selectedInterfaceId && state.snapshot)
@@ -1911,7 +2058,6 @@ function applyComputers(next, request) {
     computers.items.map((item) => item.fingerprint),
   );
   // A forgotten computer's drawn positions must not seed a slide if it is ever paired again.
-  const kept = new Set(computers.items.map((item) => item.fingerprint));
   for (const fingerprint of Object.keys(computerArrangementsStore))
     if (!kept.has(fingerprint)) forgetArrangementMotion(fingerprint);
   computerArrangementsStore = pruneComputerArrangements(computerArrangementsStore, computers);
@@ -1919,6 +2065,7 @@ function applyComputers(next, request) {
 }
 
 function startRename(fingerprint) {
+  if (renamePending) return;
   renaming = fingerprint;
   renameDraft = findComputer(computers, fingerprint)?.name ?? "";
   render();
@@ -1947,13 +2094,17 @@ async function renameComputer(fingerprint, name) {
       await readComputers("computers_rename", { fingerprint, name: trimmed }),
       request,
     );
-    renaming = renameDraft = null;
+    ({ renaming, draft: renameDraft } = renameEditAfter(
+      { renaming, draft: renameDraft },
+      fingerprint,
+    ));
+    // A newer read took this reply's place and may predate the rename, so the list is read again.
+    if (request !== computersRequest) void loadComputers();
   } catch (error) {
-    if (request === computersRequest)
-      state = { ...state, messages: [`Could not rename the computer: ${nativeError(error)}`] };
+    state = { ...state, messages: [`Could not rename the computer: ${nativeError(error)}`] };
   } finally {
     if (renamePending === fingerprint) renamePending = null;
-    if (request === computersRequest) render();
+    render();
   }
 }
 
@@ -2041,11 +2192,12 @@ async function applySetup() {
 
 // A connected link always has a draft to edit, so every view settles into one.
 // A new drop invalidates whatever copy feedback the previous one left behind.
-function applySharing(current, view) {
+function applySharing(current, view, askedAt = ++readSequence) {
   if (current.view?.lastFailure !== view?.lastFailure) {
     dropCopyRequest += 1;
     dropCopyFeedback = emptyCopyFeedback();
   }
+  sharingReadAt = askedAt;
   return initializeArrangement(applySharingView(current, view));
 }
 
@@ -2089,7 +2241,7 @@ function listenDimming() {
   if (typeof listen !== "function") return;
   void listen("dimming", (event) => {
     dimming = applyDimmingView(dimming, event.payload);
-    render();
+    scheduleRender();
   });
 }
 
@@ -2116,6 +2268,7 @@ function setDimmingEnabled(enabled) {
 
 function setDimLevel(level) {
   const clamped = clampLevel(dimming.view, level);
+  dimPreviewUnsaved = false;
   void runDimming(() => core.invoke("dimming_set_level", { level: clamped }));
 }
 
@@ -2123,12 +2276,14 @@ function setDimLevel(level) {
 function previewDimLevel(level) {
   const clamped = clampLevel(dimming.view, level);
   if (!core?.invoke) return;
+  dimPreviewUnsaved = true;
   if (dimPreview) {
     dimPreview.level = clamped;
     return;
   }
   dimPreview = { level: clamped };
   window.requestAnimationFrame(() => {
+    if (!dimPreview) return;
     const { level: settled } = dimPreview;
     dimPreview = null;
     core.invoke("dimming_preview_level", { level: settled }).catch(() => {});
@@ -2143,8 +2298,14 @@ function beginSliderDrag() {
   sliderDrag = true;
 }
 
-function endSliderDrag() {
+// A drag the system took away saves nothing, so the overlay goes back to the saved darkness.
+function endSliderDrag({ cancelled = false } = {}) {
   sliderDrag = false;
+  if (cancelled && dimPreviewUnsaved && core?.invoke && dimming.view) {
+    dimPreview = null;
+    dimPreviewUnsaved = false;
+    core.invoke("dimming_preview_level", { level: dimming.view.level }).catch(() => {});
+  }
   if (!renderAfterDrag) return;
   renderAfterDrag = false;
   render();
@@ -2156,7 +2317,7 @@ async function loadClipboard() {
   if (!core?.invoke) return;
   try {
     clipboardView = await core.invoke("clipboard_status");
-    render();
+    scheduleRender();
   } catch {
     // No such command on this backend yet (or a transient failure): the card stays hidden until a
     // status read succeeds or a "clipboard" event proves the backend actually has it.
@@ -2170,7 +2331,7 @@ function listenClipboard() {
   if (typeof listen !== "function") return;
   void listen("clipboard", (event) => {
     clipboardView = event.payload;
-    render();
+    scheduleRender();
   });
 }
 
@@ -2207,7 +2368,7 @@ async function loadPointerSwitches() {
   ]);
   pointerSwitches.autoscroll.view = autoscroll;
   pointerSwitches.swipe.view = swipe;
-  render();
+  scheduleRender();
 }
 
 // One in-flight change per switch; a failed call surfaces in the page alert, a failed save on the card.
@@ -2238,7 +2399,7 @@ async function loadPointerSpeed() {
   const view = await core.invoke("pointer_speed_status").catch(() => undefined);
   if (view === undefined) return;
   pointerSpeed = applyPointerSpeedStatus(pointerSpeed, view);
-  render();
+  scheduleRender();
 }
 
 function setPointerSpeed(step) {
@@ -2269,7 +2430,7 @@ async function loadKeyboardSwitch() {
   if (!core?.invoke || !commands) return;
   // A backend without the command leaves the page out.
   keyboardSwitch.view = await core.invoke(commands.status).catch(() => undefined);
-  render();
+  scheduleRender();
 }
 
 function setKeyboardSwitch(enabled) {
@@ -2279,23 +2440,29 @@ function setKeyboardSwitch(enabled) {
 
 // ---------- updates ----------
 
+function setUpdates(value, askedAt = ++readSequence) {
+  updates = normalizeUpdatesView(value);
+  updatesReadAt = askedAt;
+}
+
 async function loadUpdatesStatus() {
   if (!core?.invoke) return;
+  const askedAt = ++readSequence;
   try {
-    updates = normalizeUpdatesView(await core.invoke("updates_status"));
-    render();
+    setUpdates(await core.invoke("updates_status"), askedAt);
+    scheduleRender();
   } catch {
     // A stale card is safer than one that vanished; the next entry or event retries.
   }
 }
 
-// Rust announces every phase change, so the card stays live without polling.
+// Rust announces every phase and download percent; a frame draws however many arrived since the last.
 function listenUpdates() {
   const listen = window.__TAURI__?.event?.listen;
   if (typeof listen !== "function") return;
   void listen("updates", (event) => {
-    updates = normalizeUpdatesView(event.payload);
-    render();
+    setUpdates(event.payload);
+    scheduleRender();
   });
 }
 
@@ -2304,8 +2471,9 @@ async function runUpdatesCommand(invoke) {
   if (!core?.invoke || updatesPending) return;
   updatesPending = true;
   render();
+  const askedAt = ++readSequence;
   try {
-    updates = normalizeUpdatesView(await invoke());
+    setUpdates(await invoke(), askedAt);
   } catch (error) {
     state = { ...state, messages: [nativeError(error)] };
   } finally {
@@ -2318,13 +2486,23 @@ function setUpdatesAutomatic(enabled) {
   void runUpdatesCommand(() => core.invoke("updates_set_automatic", { enabled }));
 }
 
+// What the updates card gates on: whether sharing runs is read from the newest sharing view.
+function currentUpdates() {
+  const view = sharing.view;
+  return withSharingActive(
+    updates,
+    view && view.phase !== "unknown" && view.recognized ? view.sharingActive : undefined,
+    sharingReadAt > updatesReadAt,
+  );
+}
+
 function checkForUpdates() {
-  if (!canCheck(updates)) return;
+  if (!canCheck(currentUpdates())) return;
   void runUpdatesCommand(() => core.invoke("updates_check"));
 }
 
 function installUpdate() {
-  if (!canInstall(updates)) return;
+  if (!canInstall(currentUpdates())) return;
   void runUpdatesCommand(() => core.invoke("updates_install"));
 }
 
@@ -2334,7 +2512,7 @@ async function loadAutostartStatus() {
   if (!core?.invoke) return;
   try {
     autostart = normalizeAutostartView(await core.invoke("autostart_status"));
-    render();
+    scheduleRender();
   } catch {
     // A stale switch is safer than one that vanished; the next page entry retries.
   }
@@ -2377,7 +2555,7 @@ async function loadAirDropStatus() {
     const changed =
       next.everyone !== airdrop?.everyone || next.universalControl !== airdrop?.universalControl;
     airdrop = next;
-    if (changed) render();
+    if (changed) scheduleRender();
   } catch {
     // The card keeps what it last showed; the next return to MonHop asks again.
   }
@@ -2407,7 +2585,7 @@ async function loadIslandStatus() {
   if (!core?.invoke || islandPending) return;
   try {
     island = normalizeIslandView(await core.invoke("island_status"));
-    render();
+    scheduleRender();
   } catch {
     // The card keeps what it last showed; the next Settings visit asks again.
   }
@@ -2457,10 +2635,11 @@ async function runSharing(kind, invoke) {
   sharing = beginPending(sharing, kind);
   const generation = sharing.generation;
   render();
+  const askedAt = ++readSequence;
   try {
     const view = await invoke();
     if (!isCurrentPending(sharing, generation)) return;
-    sharing = applySharing(settlePending(sharing, generation), view);
+    sharing = applySharing(settlePending(sharing, generation), view, askedAt);
   } catch (error) {
     sharing = failPending(sharing, generation, nativeError(error));
   }
@@ -2506,33 +2685,48 @@ async function refreshSharingStatus() {
   if (!core?.invoke || sharingStatusPending) return;
   sharingStatusPending = true;
   const generation = sharing.generation;
-  // A render that only rebuilds the same view is wasted work, so a poll that changes nothing skips it.
-  let changed = true;
+  const before = sharing;
+  const updatesBefore = currentUpdates();
+  const askedAt = ++readSequence;
   try {
     const view = await core.invoke("sharing_status");
     // A reply that predates a newer command is stale, whatever it says.
-    if (sharing.pending === null && generation === sharing.generation) {
-      const next = applySharing(sharing, view);
-      changed = !sameSharingView(next.view, sharing.view);
-      sharing = next;
-    }
+    if (isCurrentRead(sharing, generation)) sharing = applySharing(sharing, view, askedAt);
   } catch (error) {
-    sharing = {
-      ...sharing,
-      message: `Could not read the connection status: ${nativeError(error)}`,
-    };
+    sharing = failSharingPoll(
+      sharing,
+      generation,
+      `Could not read the connection status: ${nativeError(error)}`,
+    );
   } finally {
     sharingStatusPending = false;
   }
-  if (changed) render();
+  // A render that only rebuilds what is already on screen is wasted work, so a poll that changes
+  // neither the view nor a message skips it.
+  // The update controls read whichever source is newer, so they can change when the view did not.
+  if (
+    sharingShownChanged(before, sharing) ||
+    currentUpdates().sharingActive !== updatesBefore.sharingActive
+  )
+    scheduleRender();
   followComputers();
   scheduleSharingPoll();
 }
 
+function sharingShownChanged(before, after) {
+  return (
+    before.message !== after.message ||
+    before.pollMessage !== after.pollMessage ||
+    !sameSharingView(before.view, after.view)
+  );
+}
+
+// Hidden, the window reads nothing it cannot show; returning reads once and polling picks up.
 function scheduleSharingPoll() {
   if (
     sharingPollTimer !== null ||
     !core?.invoke ||
+    document.visibilityState === "hidden" ||
     !shouldPollSharing(sharing, pollFingerprint(computers))
   )
     return;
@@ -2544,82 +2738,120 @@ function scheduleSharingPoll() {
 
 // ---------- saved arrangements ----------
 
-// The library lists only what fits the connected pair, so the list follows the link's topology revision.
+// The library lists only what fits the connected group, so the list follows the link's topology
+// revision. Reads and edits share one request number, so only the newest reply lands.
 function syncArrangements() {
   if (!core?.invoke) return;
   // Only a connected link has the inspection the library is filtered by; a dialing link would list nothing.
-  const revision = sharing.view?.phase === "connected" ? sharing.view.revision : null;
-  if (revision === arrangementsRevision || Date.now() < arrangementsRetry.at) return;
-  arrangementsRevision = revision;
-  if (revision !== null) void loadArrangements(revision);
+  const scope = sharing.view?.phase === "connected" ? arrangementsScope(sharing.view) : null;
+  const followed = savedList.revision;
+  const read = savedListRead(savedList, scope, Date.now());
+  savedList = read.list;
+  if (savedList.revision !== followed) {
+    window.clearTimeout(savedListRetry);
+    savedListRetry = null;
+  }
+  if (read.request !== null) void loadArrangements(scope, read.request);
 }
 
-// A reply belongs to the revision it was asked for; a failed read is retried on later polls, backing off.
-async function loadArrangements(revision) {
+async function loadArrangements(scope, request) {
   try {
     const list = await core.invoke("sharing_arrangements");
-    if (sharing.view?.revision !== revision || !isLinkActive(sharing)) return;
-    sharing = setArrangements(sharing, list);
-    arrangementsRetry = { at: 0, delay: 0 };
+    const settled = settleSavedList(savedList, request);
+    if (!settled.current) return;
+    savedList = settled.list;
+    if (arrangementsScope(sharing.view) !== scope || !isLinkActive(sharing)) return;
+    sharing = setArrangements(sharing, list, scope);
+    if (savedListFailure && sharing.message === savedListFailure)
+      sharing = { ...sharing, message: "" };
+    savedListFailure = "";
   } catch (error) {
-    if (arrangementsRevision === revision) arrangementsRevision = null;
-    arrangementsRetry = {
-      at: Date.now() + arrangementsRetry.delay,
-      delay: Math.min(Math.max(arrangementsRetry.delay * 2, 2000), 30000),
-    };
-    sharing = {
-      ...sharing,
-      message: `Could not read the saved arrangements: ${nativeError(error)}`,
-    };
+    const failed = failSavedList(savedList, request, Date.now());
+    if (!failed.current) return;
+    savedList = failed.list;
+    savedListFailure = `Could not read the saved arrangements: ${nativeError(error)}`;
+    sharing = { ...sharing, message: savedListFailure };
+    retrySavedList();
   }
-  render();
+  scheduleRender();
 }
 
-async function saveArrangement(name) {
+// A failed read is tried again once its backoff passes, whether or not anything else renders.
+function retrySavedList() {
+  window.clearTimeout(savedListRetry);
+  savedListRetry = window.setTimeout(
+    () => {
+      savedListRetry = null;
+      syncArrangements();
+    },
+    Math.max(savedList.retryAt - Date.now(), 0),
+  );
+}
+
+// `replace` is the user's own Replace; without it, Rust refuses a name that already exists.
+async function saveArrangement(name, replace = false) {
   const layout = layoutForSave(sharing);
   if (!core?.invoke || !layout || controlsBusy() || !canSaveArrangement(sharing, name)) return;
-  await runArrangementCommand("sharing_arrangement_save", {
-    revision: sharing.view.revision,
-    name,
-    layout,
-  });
+  await runArrangementCommand(
+    "sharing_arrangement_save",
+    { revision: sharing.view.revision, name, layout, replace: replace === true },
+    (list) => list,
+  );
 }
 
-async function deleteArrangement(name) {
-  const fingerprint = activeFingerprint();
-  if (!core?.invoke || !fingerprint || controlsBusy() || !arrangementByName(sharing, name)) return;
-  await runArrangementCommand("sharing_arrangement_forget", { fingerprint, name });
+// The menu names the row's set of computers; forgetting goes through one paired computer of that set.
+async function deleteArrangement(name, rowMembers) {
+  const entry = arrangementsListed(sharing) ? arrangementByName(sharing, name, rowMembers) : null;
+  const paired = computers.items.map((item) => item.fingerprint);
+  const fingerprint = forgetThrough(entry, paired, activeFingerprint());
+  if (!core?.invoke || !fingerprint || controlsBusy() || !entry) return;
+  const members = entry.members;
+  // Forget answers with every arrangement made with that computer, across all of its sets.
+  await runArrangementCommand(
+    "sharing_arrangement_forget",
+    { fingerprint, name: entry.name, ...(members ? { members } : {}) },
+    (list) => (members ? arrangementsFor(list, members) : list),
+  );
 }
 
-// Both library commands answer with the whole list, so one path applies either reply: to the
-// editor's list and to the computer card's history, which show the same library.
-async function runArrangementCommand(command, payload) {
+// Save answers with the group's list and forget with the computer's, so `editorList` picks the
+// editor's part. Each computer card holds another scope and is read again instead of overwritten.
+async function runArrangementCommand(command, payload, editorList) {
   const fingerprint = activeFingerprint();
+  const scope = arrangementsScope(sharing.view);
   sharing = beginPending(sharing, "arrangement");
   const generation = sharing.generation;
-  const request = (arrangementRequests.get(fingerprint) ?? 0) + 1;
-  if (fingerprint) arrangementRequests.set(fingerprint, request);
+  const edit = savedListEdit(savedList);
+  savedList = edit.list;
+  window.clearTimeout(savedListRetry);
+  savedListRetry = null;
   layoutForget = clearForgetFor(layoutForget, fingerprint);
   render();
   try {
     const list = await core.invoke(command, payload);
-    if (!isCurrentPending(sharing, generation)) return;
-    sharing = setArrangements(settlePending(sharing, generation), list);
-    if (fingerprint && arrangementRequests.get(fingerprint) === request)
-      computerArrangementsStore = setComputerArrangements(
-        computerArrangementsStore,
-        fingerprint,
-        list,
-      );
+    const settled = settleSavedList(savedList, edit.request);
+    savedList = settled.list;
+    // Another command took over, so this answer is not shown and the list is read again.
+    if (!isCurrentPending(sharing, generation)) {
+      savedList = savedListStale(savedList);
+      sharing = staleArrangements(sharing);
+      syncArrangements();
+      return;
+    }
+    sharing = settlePending(sharing, generation);
+    if (settled.current) sharing = setArrangements(sharing, editorList(list), scope);
   } catch (error) {
-    sharing = failPending(sharing, generation, nativeError(error));
+    savedList = failSavedList(savedList, edit.request, Date.now(), { edit: true }).list;
+    sharing = staleArrangements(failPending(sharing, generation, nativeError(error)));
   }
+  syncArrangements();
+  refreshComputerArrangements();
   render();
 }
 
-function loadSavedArrangement(name) {
-  if (controlsBusy() || !canLoadArrangement(sharing, name)) return;
-  sharing = loadArrangement(sharing, name);
+function loadSavedArrangement(name, members) {
+  if (controlsBusy() || !canLoadArrangement(sharing, name, members)) return;
+  sharing = loadArrangement(sharing, name, members);
   touchSetupLink();
   render();
 }
@@ -2644,8 +2876,9 @@ function listArrangementsFor(fingerprint) {
 
 // A commit remembers its layout beside the setup it writes, so every list already read is read
 // again with the computers. One with its own read or forget in flight is read after that ends.
-function refreshComputerArrangements() {
+function refreshComputerArrangements({ except = null } = {}) {
   for (const fingerprint of Object.keys(computerArrangementsStore)) {
+    if (fingerprint === except) continue;
     if (computerArrangements(computerArrangementsStore, fingerprint).loading)
       arrangementsRefreshAfter.add(fingerprint);
     else void readArrangementsFor(fingerprint, listArrangementsFor(fingerprint), { quiet: true });
@@ -2653,15 +2886,16 @@ function refreshComputerArrangements() {
 }
 
 // Forget is armed on the first press and runs on the second, one row at a time across the app.
-function pressLayoutForget(fingerprint, name) {
-  const { armed, forget } = pressForget(layoutForget, fingerprint, name);
+function pressLayoutForget(fingerprint, name, members = null) {
+  const { armed, forget } = pressForget(layoutForget, fingerprint, name, members);
   layoutForget = armed;
   // Drawn first either way: a forget the app is too busy to run must not leave the row armed.
   render();
-  if (forget) void forgetComputerArrangement(fingerprint, name);
+  if (forget) void forgetComputerArrangement(fingerprint, name, members);
 }
 
-async function forgetComputerArrangement(fingerprint, name) {
+// `members` names the exact entry, since one name can be saved for several sets of computers.
+async function forgetComputerArrangement(fingerprint, name, members = null) {
   if (
     !core?.invoke ||
     !fingerprint ||
@@ -2669,15 +2903,22 @@ async function forgetComputerArrangement(fingerprint, name) {
     computerArrangements(computerArrangementsStore, fingerprint).loading
   )
     return;
-  await readArrangementsFor(fingerprint, () =>
-    core.invoke("sharing_arrangement_forget", { fingerprint, name }),
+  await readArrangementsFor(
+    fingerprint,
+    () =>
+      core.invoke("sharing_arrangement_forget", {
+        fingerprint,
+        name,
+        ...(members ? { members } : {}),
+      }),
+    { edited: true },
   );
 }
 
-// One command per computer at a time. Its reply is the whole list, so it lands in that computer's
-// history and, when this is the computer in use, in the connected editor's list as well. A quiet
-// read leaves the rows as they are while it runs.
-async function readArrangementsFor(fingerprint, invoke, { quiet = false } = {}) {
+// One command per computer at a time. Its reply is that computer's whole history, across every set
+// it was saved with. A forget also changes the editor's list and the other members' histories, so
+// those are read again. A quiet read leaves the rows as they are while it runs.
+async function readArrangementsFor(fingerprint, invoke, { quiet = false, edited = false } = {}) {
   const request = (arrangementRequests.get(fingerprint) ?? 0) + 1;
   arrangementRequests.set(fingerprint, request);
   if (!quiet) {
@@ -2689,7 +2930,23 @@ async function readArrangementsFor(fingerprint, invoke, { quiet = false } = {}) 
   try {
     const list = await invoke();
     if (arrangementRequests.get(fingerprint) !== request) return;
-    applyArrangementList(fingerprint, list);
+    const before = computerArrangements(computerArrangementsStore, fingerprint).items;
+    computerArrangementsStore = setComputerArrangements(
+      computerArrangementsStore,
+      fingerprint,
+      list,
+    );
+    forgetLayoutRows(
+      fingerprint,
+      before,
+      computerArrangements(computerArrangementsStore, fingerprint).items,
+    );
+    if (edited) {
+      savedList = savedListStale(savedList);
+      sharing = staleArrangements(sharing);
+      syncArrangements();
+      refreshComputerArrangements({ except: fingerprint });
+    }
   } catch (error) {
     if (arrangementRequests.get(fingerprint) !== request) return;
     computerArrangementsStore = failComputerArrangements(
@@ -2703,16 +2960,9 @@ async function readArrangementsFor(fingerprint, invoke, { quiet = false } = {}) 
     fingerprint,
     computerArrangements(computerArrangementsStore, fingerprint).items,
   );
-  render();
+  scheduleRender();
   if (arrangementsRefreshAfter.delete(fingerprint))
     void readArrangementsFor(fingerprint, listArrangementsFor(fingerprint), { quiet: true });
-}
-
-// Both surfaces read the same library, so neither may keep showing an entry the other removed.
-function applyArrangementList(fingerprint, list) {
-  computerArrangementsStore = setComputerArrangements(computerArrangementsStore, fingerprint, list);
-  if (fingerprint === activeFingerprint() && isLinkActive(sharing))
-    sharing = setArrangements(sharing, list);
 }
 
 function linkedWith(fingerprint) {
@@ -2720,16 +2970,22 @@ function linkedWith(fingerprint) {
     connected: isConnected(sharing),
     peerFingerprint: sharing.view?.peerFingerprint,
     active: activeFingerprint(),
+    members: linkedMembers(sharing.view),
   });
 }
 
 // Loading from an inspector is gated and run against that computer's own list, so an enabled button
 // always does something: it puts the layout into the draft the canvas is editing, opening Arrange
 // with that computer first when its link is not up.
-function loadComputerArrangement(fingerprint, name) {
+function loadComputerArrangement(fingerprint, name, members = null) {
   const store = computerArrangements(computerArrangementsStore, fingerprint);
-  const entry = store.items.find((item) => item.name === name) ?? null;
-  const gate = loadGate({ linked: linkedWith(fingerprint), canArrange: canArrangeNow(), entry });
+  const entry = store.items.find((item) => isArrangement(item, name, members)) ?? null;
+  const gate = loadGate({
+    linked: linkedWith(fingerprint),
+    canArrange: canArrangeNow(),
+    entry,
+    group: isConnected(sharing) ? linkedMembers(sharing.view) : null,
+  });
   if (!gate.enabled || controlsBusy()) {
     sharing = { ...sharing, message: gate.reason || "The arrangement could not be loaded." };
     render();

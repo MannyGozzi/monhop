@@ -1,4 +1,4 @@
-import { ACCORDION_TOGGLE, createAccordion, presence } from "./accordion.mjs";
+import { ACCORDION_TOGGLE, createAccordion, forgetPanels, presence } from "./accordion.mjs";
 import { computerStatus, findPeer } from "./computer-status.mjs";
 import { computerArrangements, displayName } from "./computers-model.mjs";
 import { platformLabel } from "./pairing-model.mjs";
@@ -6,6 +6,7 @@ import {
   displayNoticeCopy,
   isConnected,
   isSessionActive,
+  linkedMembers,
   noticePresentation,
   releaseToShareCopy,
 } from "./sharing-model.mjs";
@@ -25,6 +26,7 @@ import {
   isInFlight,
   isLinkedWith,
   layoutChips,
+  layoutRowKey,
   layoutRows,
   resolveEnabledList,
   shareSwitchLabel,
@@ -34,6 +36,7 @@ import {
   button,
   copyFeedbackControls,
   el,
+  forgetMotionAbout,
   forgetSwap,
   icon,
   motionMs,
@@ -51,6 +54,23 @@ import {
 
 // A saved arrangements list rebuilt within this window is still the same entrance, stagger included.
 const LIST_ENTER_MS = 600;
+
+// A saved arrangement that left a computer's list lets go of what its row's motion remembered;
+// every such key holds the row's whole key.
+export function forgetLayoutRows(fingerprint, before, after) {
+  const kept = new Set(after.map((entry) => layoutRowKey(fingerprint, entry.name, entry.members)));
+  for (const entry of before) {
+    const key = layoutRowKey(fingerprint, entry.name, entry.members);
+    if (!kept.has(key)) forgetMotionAbout(key);
+  }
+}
+
+// A computer that is no longer paired lets go of everything its card's motion remembered; every
+// such key names its fingerprint.
+export function forgetComputerMotion(fingerprint) {
+  forgetPanels(fingerprint);
+  forgetMotionAbout(fingerprint);
+}
 
 // A computer's inspector: who it is, its state with the one switch that shares with it, the
 // directions of control, its clipboard, its arrangement and saved arrangements, its details and Forget.
@@ -173,13 +193,14 @@ function pairPicture(computer, key) {
 }
 
 // The name reads as text and edits in place: a pencil appears on hover and focus, and the line
-// below it says how to finish.
-function nameButton(ctx, computer, name) {
+// below it says how to finish. One rename saves at a time, so another waits for it.
+export function nameButton(ctx, computer, name) {
   const node = el("button", {
     className: "computer-name",
     attrs: { type: "button", title: "Click to rename", "aria-label": `Rename ${name}` },
     children: [el("span", { text: name }), icon("pencil", 12)],
   });
+  node.disabled = Boolean(ctx.renamePending);
   node.dataset.focusKey = `inspector-name-${computer.fingerprint}`;
   node.addEventListener("click", () => ctx.actions.startRename(computer.fingerprint));
   return node;
@@ -401,13 +422,16 @@ function layoutsDisclosure(ctx, computer, key) {
   const store = computerArrangements(ctx.computerArrangements, fingerprint);
   const entries = layoutRows({
     fingerprint,
+    computers: ctx.computers,
     entries: store.items,
     armed: layoutForget,
     linked: isLinkedWith(fingerprint, {
       connected: isConnected(sharing),
       peerFingerprint: sharing.view?.peerFingerprint,
       active,
+      members: linkedMembers(sharing.view),
     }),
+    group: isConnected(sharing) ? linkedMembers(sharing.view) : null,
     canArrange: ctx.studio.canArrange,
     sessionActive: isSessionActive(sharing),
     busy,
@@ -438,7 +462,7 @@ function layoutsDisclosure(ctx, computer, key) {
 // names actually changed; each row follows the one above it.
 function layoutList(ctx, fingerprint, entries) {
   const list = rows(entries.map((item, index) => layoutRow(ctx, fingerprint, item, index)));
-  const names = JSON.stringify(entries.map((item) => item.entry.name));
+  const names = JSON.stringify(entries.map((item) => item.key));
   const elapsed = sinceChanged(`${fingerprint}-layout-list`, names);
   if (elapsed < LIST_ENTER_MS) {
     list.dataset.enter = "true";
@@ -470,7 +494,7 @@ export function layoutChipStrip(key, entry) {
 // The name over one quiet line, its crossings then its chips, with Load and Delete beside it.
 function layoutRow(ctx, fingerprint, item, index) {
   const { actions } = ctx;
-  const { entry, key, armed, disabled, load } = item;
+  const { entry, key, group, armed, disabled, load } = item;
   const node = el("div", {
     className: "row layout-row",
     children: [
@@ -484,6 +508,7 @@ function layoutRow(ctx, fingerprint, item, index) {
               el("span", {
                 text: `${entry.crossings} crossing${entry.crossings === 1 ? "" : "s"}`,
               }),
+              group ? el("span", { text: group }) : null,
               layoutChipStrip(`layout-${key}`, entry),
             ],
           }),
@@ -510,7 +535,7 @@ function forgetLayoutButton(actions, fingerprint, entry, key, armed, disabled) {
     disabled,
     pressed: armed,
     focusKey: `layout-forget-${key}`,
-    onClick: () => actions.pressLayoutForget(fingerprint, entry.name),
+    onClick: () => actions.pressLayoutForget(fingerprint, entry.name, entry.members),
   });
   node.append(stableLabel(`layout-forget-${key}`, ["Delete", "Confirm delete"], armed ? 1 : 0));
   return node;
@@ -524,7 +549,7 @@ function loadButton(actions, fingerprint, entry, key, load, disabled) {
     size: "sm",
     disabled: disabled || !load.enabled,
     focusKey: `layout-load-${key}`,
-    onClick: () => void actions.loadComputerArrangement(fingerprint, entry.name),
+    onClick: () => void actions.loadComputerArrangement(fingerprint, entry.name, entry.members),
   });
   if (load.reason || load.hint) node.title = load.reason || load.hint;
   return node;

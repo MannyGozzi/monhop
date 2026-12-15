@@ -542,10 +542,17 @@ export function createSeamOverlay(motion = null) {
         ring.className = "seam-pulse";
         ring.style.translate = knobTranslate(seam.place.knob);
         lanes.knob.prepend(ring);
-        ring.addEventListener("animationend", () => ring.remove(), { once: true });
+        removeAfterAnimation(ring);
       }
     },
   };
+}
+
+// A node that only exists for its CSS animation goes when it ends, or when reduced motion or a hidden
+// stage cancels it instead.
+export function removeAfterAnimation(node) {
+  for (const type of ["animationend", "animationcancel"])
+    node.addEventListener(type, () => node.remove(), { once: true });
 }
 
 // Where along its crossing the light fills from and drains to: the handle, else the middle.

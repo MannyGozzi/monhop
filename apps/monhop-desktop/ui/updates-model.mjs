@@ -84,6 +84,14 @@ export function updatesStatusText(view) {
   }
 }
 
+// Whether sharing runs comes from whichever of the two views was read last; Rust still refuses
+// on its own.
+export function withSharingActive(view, sharingActive, sharingNewer = true) {
+  return typeof sharingActive === "boolean" && sharingNewer && sharingActive !== view.sharingActive
+    ? { ...view, sharingActive }
+    : view;
+}
+
 export function canCheck(view) {
   return !view.sharingActive && !BUSY_PHASES.has(view.phase);
 }

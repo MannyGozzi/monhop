@@ -65,6 +65,14 @@ function round(value) {
   return Math.round(value * 100) / 100;
 }
 
+// A saved arrangement's row and focus identity: its whole name within its set of computers, so no
+// two listed entries ever share one. Bounded by the name and member limits, so nothing is cut.
+export function savedEntryKey(entry) {
+  const members = Array.isArray(entry?.members) ? entry.members.join(".") : "";
+  const name = Array.from(String(entry?.name ?? ""), (char) => char.codePointAt(0).toString(36));
+  return `arrangement-${members}_${name.join("-")}`;
+}
+
 // One section per computer with displays, in the group's order, each display with what it is and
 // whether its switch can move. `scope` keeps one computer's section, for a menu opened from one of
 // its displays; `selected` marks the display that opened it.

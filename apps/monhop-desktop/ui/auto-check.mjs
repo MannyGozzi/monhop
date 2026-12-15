@@ -20,13 +20,15 @@ export function snapshotCheckResult(snapshot, freshness) {
   return { automaticFailed: false, freshness };
 }
 
+// Pairing opens once for each network the user moves to. Only the network it is open on now
+// counts, so returning to an earlier network opens it there again.
 export function canOpenPairingOnEntry({
   uiCheck,
   nativeAvailable,
   busy,
   eligible,
   contextKey,
-  attemptedKeys,
+  openedKey,
 } = {}) {
   return (
     !uiCheck &&
@@ -35,14 +37,12 @@ export function canOpenPairingOnEntry({
     eligible === true &&
     typeof contextKey === "string" &&
     contextKey.length > 0 &&
-    !attemptedKeys?.has(contextKey)
+    contextKey !== openedKey
   );
 }
 
-export function recordPairingOpenContext(attemptedKeys, contextKey) {
-  return typeof contextKey === "string" && contextKey.length > 0
-    ? new Set([...(attemptedKeys ?? []), contextKey])
-    : new Set(attemptedKeys ?? []);
+export function recordPairingOpenContext(openedKey, contextKey) {
+  return typeof contextKey === "string" && contextKey.length > 0 ? contextKey : openedKey;
 }
 
 export function selectedNetworkContextKey(selected) {

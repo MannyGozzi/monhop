@@ -444,6 +444,11 @@ html[data-platform="windows"] .window-controls:not([hidden]) { display: flex; }
 .canvas-pane { position: relative; isolation: isolate; display: grid; grid-template-rows: auto minmax(0, 1fr) auto; row-gap: var(--gap-2); min-width: 0; min-height: 0; transition: opacity var(--motion-base) var(--ease-out); }
 .canvas-pane::before { content: ""; position: absolute; z-index: -1; inset: 0; background-image: radial-gradient(circle, var(--grid-dot) var(--grid-dot-size), transparent var(--grid-dot-fade)); background-size: var(--canvas-grid) var(--canvas-grid); -webkit-mask-image: var(--grid-mask); mask-image: var(--grid-mask); pointer-events: none; }
 .studio[data-view="settings"] .canvas-pane { opacity: 0; transition: opacity var(--motion-base) var(--ease-in-out); }
+/* Once Settings has faded over it, the canvas is neither painted nor looping until Settings leaves. */
+.studio[data-canvas-covered] .canvas-pane { visibility: hidden; }
+.studio[data-canvas-covered] .canvas-pane *,
+.studio[data-canvas-covered] .canvas-pane *::before,
+.studio[data-canvas-covered] .canvas-pane *::after { animation-play-state: paused; }
 .canvas-banners, .canvas-dock { display: flex; flex-direction: column; gap: var(--gap-2); min-width: 0; }
 /* The stage's one row is its own height, so a view can fill it exactly or grow past it and scroll. */
 .canvas-stage { position: relative; display: grid; grid-template-rows: minmax(0, 1fr); min-width: 0; min-height: 0; overflow: auto; overscroll-behavior: contain; }
@@ -788,8 +793,8 @@ html[data-platform="windows"] .window-controls:not([hidden]) { display: flex; }
   .switch[data-enter="true"][aria-checked="true"] .switch-thumb { animation-name: switch-thumb-on; }
   .computer-layouts .rows[data-enter="true"] > .row { animation: fade-up var(--motion-base) var(--ease-out) calc(var(--motion-delay, 0ms) + var(--row-index, 0) * var(--motion-stagger)) both; }
   .notice-dot { animation: notice-dot var(--loop-pulse) var(--ease-in-out) infinite; }
-  .stable-label[data-enter="true"] > [data-current="true"] { animation: fade-in var(--motion-base) var(--ease-out) var(--motion-delay, 0ms) both; }
-  .stable-label[data-enter="true"] > [data-current="false"] { animation: fade-out var(--motion-fast) var(--ease-in-out) var(--motion-delay, 0ms) both; }
+  .stable-label[data-enter="true"] > [data-fading="true"] { animation: label-fade var(--motion-base) var(--ease-out) var(--motion-delay, 0ms) both; }
+  .stable-label[data-enter="true"] > [data-fading="true"][data-current="false"] { animation-duration: var(--motion-fast); animation-timing-function: var(--ease-in-out); }
   .pair-badge[data-enter="true"] { animation: pop-in var(--motion-spring) var(--ease-spring) var(--motion-delay, 0ms) both; }
   .pair-badge[data-enter="true"] .pair-badge-symbol { animation: pop-in var(--motion-spring) var(--ease-spring) calc(var(--motion-delay, 0ms) + (var(--symbol-index, 0) + 1) * var(--motion-stagger)) both; }
 }
@@ -835,6 +840,9 @@ html[data-platform="windows"] .window-controls:not([hidden]) { display: flex; }
 /* Un-isolated, so this layer paints in the same stacking context as groupLayer (svg.replaceChildren
    order in arrangement-view.mjs) instead of jumping in front of or behind live groups while it fades. */
 .arrangement-leaving { position: absolute; pointer-events: none; }
+/* Only page-out's keyframes show a leaving group, so one cancelled mid-fade leaves nothing drawn;
+   scoped to its layer so a later sheet's quiet or dragging opacity never outranks it. */
+.arrangement-leaving .arrangement-group[data-motion="leave"] { opacity: 0; }
 .arrangement-seam-underlay { stroke: var(--background); stroke-linecap: round; stroke-width: var(--seam-underlay-width); }
 .arrangement-seam { stroke: var(--primary); stroke-linecap: round; stroke-width: var(--stroke-bold); filter: var(--filter-seam-glow); }
 .arrangement-seams.is-preview .arrangement-seam { stroke-dasharray: var(--gap-1) var(--gap-1); }
@@ -907,11 +915,12 @@ html[data-platform="windows"] .window-controls:not([hidden]) { display: flex; }
 /* A theme change cross-fades the whole window; nothing else uses view transitions. */
 :root[data-theme-switch="true"]::view-transition-old(root), :root[data-theme-switch="true"]::view-transition-new(root) { animation-duration: var(--motion-base); animation-timing-function: var(--ease-in-out); }
 
-@keyframes page-out { to { opacity: 0; } }
+@keyframes page-out { from { opacity: 1; } to { opacity: 0; } }
 @keyframes fade-up { from { opacity: 0; transform: translateY(var(--motion-rise)); } }
 /* In/out pairs end on the element's own resting style, so one keyframe serves every state. */
 @keyframes fade-in { from { opacity: 0; } }
 @keyframes fade-out { from { opacity: 1; } }
+@keyframes label-fade { from { opacity: var(--label-from); } }
 @keyframes pop-in { from { opacity: 0; transform: scale(var(--scale-pop)); } }
 @keyframes tile-in { from { opacity: 0; transform: scale(var(--scale-enter)); } }
 @keyframes tile-out { to { opacity: 0; transform: scale(var(--scale-pop)); } }

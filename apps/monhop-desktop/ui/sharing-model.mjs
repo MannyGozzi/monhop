@@ -23,7 +23,9 @@ import {
 
 export const MAX_CROSSINGS = 32;
 const MAX_LINKS = 64;
+// Per set of computers, as the native library keeps them; one computer's history spans several sets.
 const MAX_ARRANGEMENTS = 32;
+const MAX_LISTED_ARRANGEMENTS = 512;
 export const MAX_ARRANGEMENT_NAME = 64;
 const MAX_MEMBERS = 8;
 const MAX_DISPLAYS_TOTAL = 32;
@@ -64,8 +66,14 @@ export function initialSharingState() {
     appliedRevision: null,
     appliedSignature: null,
     arrangements: [],
+    // The link revision and set of computers `arrangements` was read or edited for; Save, Load and
+    // Delete wait until it is the connected group's.
+    arrangementsScope: null,
     syncApplied: false,
+    // What only the UI can report; it stays until the next command, a working edit or Dismiss.
     message: "",
+    // Why the status could not be read; the next reply clears it.
+    pollMessage: "",
   };
 }
 
@@ -84,8 +92,11 @@ export function isCurrentPending(state, generation) {
   return state.pending?.generation === generation;
 }
 
+// Settling moves the generation on too, so a status read asked while the command ran is dropped.
 export function settlePending(state, generation) {
-  return isCurrentPending(state, generation) ? { ...state, pending: null } : state;
+  return isCurrentPending(state, generation)
+    ? { ...state, pending: null, generation: state.generation + 1 }
+    : state;
 }
 
 export function failPending(state, generation, message) {
@@ -93,8 +104,19 @@ export function failPending(state, generation, message) {
   return {
     ...state,
     pending: null,
+    generation: state.generation + 1,
     message: boundedText(message, 1000) || "The action did not finish.",
   };
+}
+
+// A status read lands only when no command ran or runs since it was asked.
+export function isCurrentRead(state, generation) {
+  return state.pending === null && state.generation === generation;
+}
+
+export function failSharingPoll(state, generation, message) {
+  if (!isCurrentRead(state, generation)) return state;
+  return { ...state, pollMessage: boundedText(message, 1000) || "The status could not be read." };
 }
 
 export function applySharingView(state, value) {
@@ -104,16 +126,16 @@ export function applySharingView(state, value) {
     return {
       ...state,
       view: { ...(state.view ?? view), phase: "unknown", busy: false, message: view.message },
-      message: view.message,
+      pollMessage: view.message,
     };
   const previous = state.view;
   // The view narrates its own phase on every poll; state.message stays for what only the UI can report.
-  let next = { ...state, view, message: "" };
+  let next = { ...state, view, pollMessage: "" };
   // Apply closes the link with the sync still "applied", so only a live link with no applied sync clears it.
   next.syncApplied =
     view.sync.state === "applied" || (!LINK_PHASES.has(view.phase) && state.syncApplied === true);
   // The link is gone: keep the draft and the applied receipt; saved arrangements are listed again on reconnect.
-  if (!LINK_PHASES.has(view.phase)) return { ...next, arrangements: [] };
+  if (!LINK_PHASES.has(view.phase)) return { ...next, arrangements: [], arrangementsScope: null };
   const signature = view.synchronizedLayout ? layoutSignature(view.synchronizedLayout) : null;
   const newlyApplied =
     view.sync.state === "applied" &&
@@ -399,61 +421,71 @@ export function hiddenDisplayIds(state, layout = state.layout) {
   return arrangedDisplays(state, layout).hidden;
 }
 
-// Each monitor cabled to more than one member, with the member currently showing it and whether
-// another member could show it instead. A layout saved before its copies were known as one monitor
-// can show several, which leaves the member unchosen (`side: null`).
+// Each monitor cabled to more than one member, with the member currently showing it. `cabled` names
+// every member holding a copy, in member order; `available` the ones that can be chosen now, which
+// never strands another member without a display it shows (the current side always can). A layout
+// saved before its copies were known as one monitor can show several, which leaves the member
+// unchosen (`side: null`).
 export function sharedMonitorChoices(state) {
   const { hidden, pairs, all } = arrangedDisplays(state);
   const gone = new Set(hidden);
-  const memberList = all.order.map((key) => ({ key, displays: all.byKey[key] }));
   const choices = [];
-  for (const { monitor, copies } of pairs) {
-    const visible = copies.filter((copy) => !gone.has(copy.display.id));
-    if (visible.length > 1) {
-      choices.push({ monitor, name: visible[0].display.name, side: null, canSwap: true });
-      continue;
-    }
-    if (visible.length !== 1) continue;
-    const shown = visible[0];
-    const alternative = copies.find((copy) => copy !== shown);
-    if (!alternative) continue;
-    const swapped = hiddenDisplaysAcross(memberList, [
-      ...hidden.filter((id) => id !== alternative.display.id),
-      shown.display.id,
-    ]);
+  for (const pair of pairs) {
+    const visible = pair.copies.filter((copy) => !gone.has(copy.display.id));
+    if (!visible.length) continue;
+    const side = visible.length === 1 ? visible[0].key : null;
+    const cabled = all.order.filter((key) => pair.copies.some((copy) => copy.key === key));
+    const available = cabled.filter(
+      (key) => key === side || !strandedBy(pair, key, gone, all.byKey),
+    );
     choices.push({
-      monitor,
-      name: shown.display.name,
-      side: shown.key,
-      canSwap: swapped.includes(shown.display.id),
+      monitor: pair.monitor,
+      name: visible[0].display.name,
+      side,
+      canSwap: available.some((key) => key !== side),
+      cabled,
+      available,
     });
   }
   return choices;
 }
 
-// Marks which member shows on a shared monitor: its tile keeps its place and the other copies leave the picture.
+// The copy choosing `key` for `pair` would take out of the picture although it is the last display
+// its member shows now, or null when every member losing a copy keeps another.
+function strandedBy(pair, key, gone, byKey) {
+  return (
+    pair.copies.find(
+      (copy) =>
+        copy.key !== key &&
+        !gone.has(copy.display.id) &&
+        !(byKey[copy.key] ?? []).some(
+          (display) => display.id !== copy.display.id && !gone.has(display.id),
+        ),
+    ) ?? null
+  );
+}
+
+// Marks which member shows on a shared monitor: its tile keeps its place and the other copies leave
+// the picture. Nothing else changes: a choice that would leave a member with no display it shows is
+// refused whole, rather than bringing back a display the user took out.
 export function setMonitorSide(state, monitor, memberKey) {
   if (!isConnected(state) || isBusySharing(state)) return state;
   const { hidden: before, pairs, all } = arrangedDisplays(state);
   const pair = pairs.find((candidate) => candidate.monitor === monitor);
   const copy = pair?.copies.find((candidate) => candidate.key === memberKey);
-  const othersShown = pair?.copies.some(
-    (candidate) => candidate !== copy && !before.includes(candidate.display.id),
-  );
-  if (!pair || !copy || (!before.includes(copy.display.id) && !othersShown)) return state;
-  const others = pair.copies.filter((candidate) => candidate !== copy);
-  const memberList = all.order.map((key) => ({ key, displays: all.byKey[key] }));
-  const hidden = hiddenDisplaysAcross(memberList, [
-    ...before.filter((id) => id !== copy.display.id),
-    ...others.map((candidate) => candidate.display.id),
-  ]);
-  const stillShown = others.filter((candidate) => !hidden.includes(candidate.display.id));
-  if (stillShown.length)
+  if (!copy) return state;
+  const gone = new Set(before);
+  const leaving = pair.copies
+    .filter((candidate) => candidate !== copy && !gone.has(candidate.display.id))
+    .map((candidate) => candidate.display.id);
+  if (!gone.has(copy.display.id) && !leaving.length) return state;
+  const stranded = strandedBy(pair, memberKey, gone, all.byKey);
+  if (stranded)
     return {
       ...state,
-      message: `${stillShown[0].display.name} is the only display ${ownerName(stillShown[0].key, all.localKey)} has left, so it cannot be shown on this one.`,
+      message: `${stranded.display.name} is the only display ${ownerName(stranded.key, all.localKey)} has left, so it cannot be shown on this one.`,
     };
-  return withHidden(state, hidden);
+  return withHidden(state, [...before.filter((id) => id !== copy.display.id), ...leaving]);
 }
 
 // Every display each member reports, whether it is in the picture, and whether it could leave it.
@@ -608,7 +640,7 @@ export function setArrangement(state, placement, moving = { side: "peer" }, snap
   };
   // A move that resolves back to the same picture changes nothing.
   if (sameDraft(state.layout, layout)) return state;
-  return { ...state, layout, syncApplied: false };
+  return { ...state, layout, syncApplied: false, message: "" };
 }
 
 function sameDraft(current, next) {
@@ -680,9 +712,15 @@ function appliedDraft(state) {
   return proposal?.crossings?.length && proposal.placement ? proposal : null;
 }
 
+// States are replaced, never edited, so one validation answers for each state object.
+const layoutsForSave = new WeakMap();
+
 export function layoutForSave(state) {
+  if (layoutsForSave.has(state)) return layoutsForSave.get(state);
   const validation = validateLayout(state, state.layout);
-  return validation.ok ? validation.layout : null;
+  const layout = validation.ok ? validation.layout : null;
+  layoutsForSave.set(state, layout);
+  return layout;
 }
 
 export function validateLayout(state, layout = state.layout) {
@@ -875,6 +913,12 @@ function hiddenFromLayoutAcross(layout, memberList, localKey) {
   const toHide = [];
   for (const { copies } of sharedMonitorsAcross(memberList)) {
     const referenced = copies.filter((copy) => used.has(copy.display.id));
+    // Links on several copies predate knowing they are one monitor: each linked copy stays, so the
+    // links hold and which computer shows it is left to choose.
+    if (referenced.length > 1) {
+      for (const copy of copies) if (!used.has(copy.display.id)) toHide.push(copy.display.id);
+      continue;
+    }
     const localCopy = copies.find((copy) => copy.key === localKey);
     const winner =
       referenced.length === 1 && referenced[0] !== localCopy
@@ -1012,19 +1056,29 @@ function edgeSpansOverlap(left, right) {
 
 // --- named arrangements --------------------------------------------------
 
+// Names are unique only within one set of computers, so an entry is its members and its name. A
+// reply without members (an older backend) lists one set, keyed by name alone.
 export function normalizeArrangements(value) {
-  if (!Array.isArray(value) || value.length > MAX_ARRANGEMENTS) return [];
+  if (!Array.isArray(value)) return [];
   const seen = new Set();
+  const perSet = new Map();
   const entries = [];
-  for (const item of value) {
+  for (const item of value.slice(0, MAX_LISTED_ARRANGEMENTS)) {
     const source = item && typeof item === "object" ? item : {};
     const name = normalizeArrangementName(source.name);
-    if (!name || seen.has(name)) continue;
-    seen.add(name);
+    const members = source.members == null ? null : arrangementMembers(source.members);
+    if (!name || members === undefined) continue;
+    const set = membersKey(members);
+    const identity = JSON.stringify([set, name]);
+    const kept = perSet.get(set) ?? 0;
+    if (seen.has(identity) || kept >= MAX_ARRANGEMENTS) continue;
+    seen.add(identity);
+    perSet.set(set, kept + 1);
     const crossings =
       Number.isSafeInteger(source.crossings) && source.crossings >= 0 ? source.crossings : 0;
     entries.push({
       name,
+      members,
       crossings,
       layout: normalizeStoredLayout(source.layout),
       automatic: source.automatic === true,
@@ -1032,6 +1086,95 @@ export function normalizeArrangements(value) {
     });
   }
   return entries;
+}
+
+// Rust sends each entry's computers lowercase and sorted; anything else is a damaged entry (undefined).
+function arrangementMembers(value) {
+  if (!Array.isArray(value) || value.length < 2 || value.length > MAX_MEMBERS) return undefined;
+  const members = value.map(fingerprint);
+  if (members.some((member) => !member)) return undefined;
+  const sorted = [...new Set(members)].toSorted();
+  return sorted.length === members.length ? sorted : undefined;
+}
+
+function membersKey(members) {
+  return Array.isArray(members) ? members.join(",") : "";
+}
+
+// The one identity check for a listed arrangement: its name within its set of computers.
+export function isArrangement(entry, name, members = null) {
+  return Boolean(entry) && entry.name === name && membersKey(entry.members) === membersKey(members);
+}
+
+// The entries made for exactly `members`, out of a list that may span several sets.
+export function arrangementsFor(value, members) {
+  const key = membersKey(members);
+  return normalizeArrangements(value).filter((entry) => membersKey(entry.members) === key);
+}
+
+// The connected editor's list: the revision it follows, whether a read is due, one request number
+// that reads and edits share so only the newest reply lands, the edit still out, and the backoff.
+const SAVED_RETRY_FIRST_MS = 2000;
+const SAVED_RETRY_MAX_MS = 30000;
+
+export function initialSavedList() {
+  return { revision: null, due: true, request: 0, editing: null, retryAt: 0, retryDelay: 0 };
+}
+
+// `linkRevision` is the connected link's, or null. Another revision, or none, drops any read on its
+// way and the backoff; a read is due once per revision, after any backoff, and never during an edit.
+export function savedListRead(list, linkRevision, now) {
+  let next = list;
+  if (linkRevision !== list.revision)
+    next = {
+      ...list,
+      revision: linkRevision,
+      due: true,
+      request: list.request + 1,
+      retryAt: 0,
+      retryDelay: 0,
+    };
+  if (linkRevision === null || !next.due || next.editing !== null || now < next.retryAt)
+    return { list: next, request: null };
+  const request = next.request + 1;
+  return { list: { ...next, due: false, request }, request };
+}
+
+// An edit answers with the list too, so it supersedes any read still on its way and holds reads off.
+export function savedListEdit(list) {
+  const request = list.request + 1;
+  return { list: { ...list, request, editing: request }, request };
+}
+
+function endEdit(list, request) {
+  return list.editing === request ? { ...list, editing: null } : list;
+}
+
+export function settleSavedList(list, request) {
+  const ended = endEdit(list, request);
+  return request === list.request
+    ? { list: { ...ended, due: false, retryAt: 0, retryDelay: 0 }, current: true }
+    : { list: ended, current: false };
+}
+
+// The library changed elsewhere: a read on its way is dropped and the list is due again at once.
+export function savedListStale(list) {
+  return { ...list, due: true, request: list.request + 1, retryAt: 0 };
+}
+
+// A failed read or edit makes the list due again: a read after its backoff, an edit at once.
+export function failSavedList(list, request, now, { edit = false } = {}) {
+  const ended = endEdit(list, request);
+  if (request !== list.request) return { list: ended, current: false };
+  if (edit) return { list: { ...ended, due: true, retryAt: 0 }, current: true };
+  const retryDelay = Math.min(
+    Math.max(list.retryDelay * 2, SAVED_RETRY_FIRST_MS),
+    SAVED_RETRY_MAX_MS,
+  );
+  return {
+    list: { ...ended, due: true, retryAt: now + list.retryDelay, retryDelay },
+    current: true,
+  };
 }
 
 export function normalizeArrangementName(value) {
@@ -1042,19 +1185,62 @@ export function normalizeArrangementName(value) {
     : "";
 }
 
-export function setArrangements(state, value) {
-  return { ...state, arrangements: normalizeArrangements(value) };
+export function setArrangements(state, value, listedFor = arrangementsScope(state.view)) {
+  return { ...state, arrangements: normalizeArrangements(value), arrangementsScope: listedFor };
 }
 
-export function arrangementByName(state, name) {
+// The connected group's revision and its computers as the library keys a set, since membership can
+// change without a new revision. A member an older view leaves unnamed counts as one unknown.
+export function arrangementsScope(view) {
+  if (view?.revision == null || !groupFromView(view)) return null;
+  const members = linkedMembers(view).map((member) => member ?? "?");
+  return `${view.revision}|${membersKey(members.toSorted())}`;
+}
+
+// Every computer of the group a view describes, this one included; null where a view leaves one
+// unnamed.
+export function linkedMembers(view) {
+  const group = view ? groupFromView(view) : null;
+  return group ? group.order.map((key) => group.byKey[key].fingerprint ?? null) : [];
+}
+
+// The library may have changed since the list was read, so it no longer answers which names exist.
+export function staleArrangements(state) {
+  return { ...state, arrangementsScope: null };
+}
+
+// A computer's arrangements are forgotten through that computer, so a group's entry names one of its
+// paired members; an entry without members belongs to the one connected computer.
+export function forgetThrough(entry, paired, active) {
+  if (!Array.isArray(entry?.members)) return active ?? null;
+  return entry.members.find((member) => paired.includes(member)) ?? null;
+}
+
+// Save, Load and Delete act on the names listed, so they wait for the connected group's own list.
+export function arrangementsListed(state) {
+  return (
+    state.arrangementsScope !== null && state.arrangementsScope === arrangementsScope(state.view)
+  );
+}
+
+// `members`, when given, names the set too, since a name repeats across sets of computers.
+export function arrangementByName(state, name, members) {
   const wanted = normalizeArrangementName(name);
-  return wanted ? (state.arrangements.find((entry) => entry.name === wanted) ?? null) : null;
+  if (!wanted) return null;
+  const named = (entry) =>
+    members === undefined ? entry.name === wanted : isArrangement(entry, wanted, members);
+  return state.arrangements.find(named) ?? null;
 }
 
 // A saved arrangement can be loaded only while it fits both computers' current displays.
-export function canLoadArrangement(state, name) {
-  const entry = arrangementByName(state, name);
-  return Boolean(entry?.layout) && isConnected(state) && !isBusySharing(state);
+export function canLoadArrangement(state, name, members) {
+  const entry = arrangementByName(state, name, members);
+  return (
+    Boolean(entry?.layout) &&
+    isConnected(state) &&
+    !isBusySharing(state) &&
+    arrangementsListed(state)
+  );
 }
 
 export function canSaveArrangement(state, name) {
@@ -1062,17 +1248,18 @@ export function canSaveArrangement(state, name) {
     Boolean(normalizeArrangementName(name)) &&
     isConnected(state) &&
     !isBusySharing(state) &&
+    arrangementsListed(state) &&
     Boolean(layoutForSave(state))
   );
 }
 
-export function loadArrangement(state, name) {
-  if (!canLoadArrangement(state, name))
+export function loadArrangement(state, name, members) {
+  if (!canLoadArrangement(state, name, members))
     return {
       ...state,
       message: "This arrangement no longer fits the connected displays. Arrange them again.",
     };
-  return loadArrangementLayout(state, arrangementByName(state, name).layout);
+  return loadArrangementLayout(state, arrangementByName(state, name, members).layout);
 }
 
 // The one place a stored layout becomes the draft. The connected editor arrives here by name and
@@ -1179,9 +1366,11 @@ export function normalizeSharingView(value) {
   const members = normalizeMembers(source.members);
   // A well-formed `members` array with at least two entries can carry a connected picture on its
   // own, even before the legacy fields below are ever populated for a group larger than two.
+  // A first group of three or more has no saved record yet, so it arrives as `peers` alone.
   const validConnected =
     !connected ||
     Boolean(members && members.length >= 2) ||
+    Boolean(Array.isArray(source.peers) && source.peers.length && membersFromPeers(source)) ||
     Boolean(
       localDisplays?.length &&
       peerDisplays?.length &&
@@ -1354,7 +1543,32 @@ function normalizePeerView(value) {
         ? source.linkUnsteadyMs
         : 0,
     linkHopping: source.linkHopping === true,
+    notice: normalizePeerNotice(source.notice),
   };
+}
+
+const MOVED_REASONS = new Set(["unrecorded", "otherNetwork", "otherSubnet"]);
+
+// Why a computer sharing keeps trying does not connect, in the three shapes Rust names.
+function normalizePeerNotice(value) {
+  const source = value && typeof value === "object" ? value : {};
+  switch (source.kind) {
+    case "adapterMissing":
+      return { kind: "adapterMissing" };
+    case "moved": {
+      const from = boundedText(source.from, 64);
+      const to = boundedText(source.to, 64);
+      return from && to && MOVED_REASONS.has(source.why)
+        ? { kind: "moved", from, to, why: source.why }
+        : null;
+    }
+    case "unanswered":
+      return Number.isSafeInteger(source.minutes) && source.minutes >= 0
+        ? { kind: "unanswered", minutes: source.minutes }
+        : null;
+    default:
+      return null;
+  }
 }
 
 function normalizePeers(value) {

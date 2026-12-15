@@ -726,21 +726,9 @@ function updatesPage(ctx) {
 // Controls that take turns in one place: every one shares a cell, so the widest sets the width and
 // nothing beside them moves; only `current` is shown and reachable, and a change cross-fades.
 function oneOf(key, controls, current) {
-  const cell = stableLabel(
-    key,
-    controls.map(() => ""),
-    current,
-  );
+  for (const [index, control] of controls.entries()) control.inert = index !== current;
+  const cell = stableLabel(key, controls, current);
   cell.classList.add("one-of");
-  cell.replaceChildren(
-    ...controls.map((control, index) => {
-      const shown = index === current;
-      control.dataset.current = String(shown);
-      control.inert = !shown;
-      if (!shown) control.setAttribute("aria-hidden", "true");
-      return control;
-    }),
-  );
   return cell;
 }
 

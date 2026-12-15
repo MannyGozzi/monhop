@@ -7,6 +7,7 @@ import {
   displayOwner,
   displaySections,
   menuPlacement,
+  savedEntryKey,
   thumbnailRects,
 } from "./canvas-menus-model.mjs";
 
@@ -166,4 +167,27 @@ test("the displays menu lists each computer's displays, one computer when scoped
   );
   assert.equal(displayOwner(choices, "3"), "peer");
   assert.equal(displayOwner(choices, "9"), null);
+});
+
+test("a saved arrangement's key keeps its whole name and its set of computers", () => {
+  // 27 letters encode past the 80 characters keys were once cut at.
+  const prefix = "A".repeat(27);
+  const pair = ["a".repeat(64), "b".repeat(64)];
+  const trio = [...pair, "c".repeat(64)];
+  const keys = [
+    savedEntryKey({ name: `${prefix}1`, members: pair }),
+    savedEntryKey({ name: `${prefix}2`, members: pair }),
+    savedEntryKey({ name: `${prefix}1`, members: trio }),
+    savedEntryKey({ name: `${prefix}1`, members: null }),
+  ];
+  assert.equal(new Set(keys).size, keys.length);
+  assert.equal(
+    savedEntryKey({ name: "Desk", members: pair }),
+    savedEntryKey({ name: "Desk", members: [...pair] }),
+  );
+  const longest = savedEntryKey({
+    name: "\u{10FFFF}".repeat(64),
+    members: Array(8).fill("f".repeat(64)),
+  });
+  assert.ok(longest.length < 1000);
 });

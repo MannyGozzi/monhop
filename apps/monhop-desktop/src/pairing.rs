@@ -65,6 +65,8 @@ const LISTENER_STOPPED: &str = "This code stopped working. Show a new code.";
 const NETWORK_CHANGED: &str =
     "The network changed. Pairing stopped. Choose the physical network and try again.";
 const OPEN_FIRST: &str = "Open pairing on the selected network first.";
+const OTHER_NETWORK: &str =
+    "Pairing is open on another network. Open it again on the selected network, then try again.";
 const STILL_FINISHING: &str =
     "Pairing is still finishing. Complete any system prompt, or cancel and wait.";
 const WORKER_FAILED: &str =
@@ -226,6 +228,7 @@ enum Job {
 pub struct EnteredCode {
     code: PairingCode,
     showing: Ipv4Addr,
+    interface_id: String,
 }
 
 /// One pairing that reached protected storage, for the app to list and make active.
@@ -494,45 +497,62 @@ impl PairingController {
         Ok(state.view.clone())
     }
 
+    /// Refuses a Show or Enter meant for another network than the one pairing opened on, before
+    /// the app pauses sharing for it.
+    pub fn require_interface(&self, interface_id: &str) -> Result<(), String> {
+        opened_on(&lock(&self.state), interface_id)
+    }
+
     /// Shows a fresh code and listens for the computer that types it; a code already showing is
     /// spent first. Waits briefly so the returned view usually carries the code.
-    pub fn show_code(&self) -> Result<PairingView, String> {
+    pub fn show_code(&self, interface_id: &str) -> Result<PairingView, String> {
         let _operation = lock(&self.operation);
         self.require_open_app()?;
+        self.require_interface(interface_id)?;
         self.spend_shown_code()?;
         self.require_idle()?;
         let (ready, shown) = mpsc::channel();
-        self.start(PairingRole::Showing, Job::Show, Some(ready))?;
+        self.start(PairingRole::Showing, Job::Show, Some(ready), interface_id)?;
         let _ = shown.recv_timeout(SHOW_READY_WAIT);
         Ok(self.status())
     }
 
     /// Checks a typed code without sending anything: its format and check symbol, and that it
     /// names another host of the selected network.
-    pub fn check_code(&self, typed: &str) -> Result<EnteredCode, String> {
+    pub fn check_code(&self, typed: &str, interface_id: &str) -> Result<EnteredCode, String> {
         self.require_open_app()?;
         let code = PairingCode::parse(typed).map_err(display_error)?;
-        let interface_id = {
+        {
             let state = lock(&self.state);
             state.local.as_ref().ok_or(OPEN_FIRST)?;
-            state.interface_id.clone().ok_or(OPEN_FIRST)?
-        };
-        let adapter = selected_adapter(&interface_id)?;
+            opened_on(&state, interface_id)?;
+        }
+        let adapter = selected_adapter(interface_id)?;
         let showing = code
             .showing_address(adapter.address, adapter.prefix_len)
             .map_err(display_error)?;
-        Ok(EnteredCode { code, showing })
+        Ok(EnteredCode {
+            code,
+            showing,
+            interface_id: interface_id.to_owned(),
+        })
     }
 
     /// Dials the computer showing `entered` and confirms the code with it; a code this computer
     /// shows is spent first.
     pub fn enter_code(&self, entered: EnteredCode) -> Result<PairingView, String> {
+        let EnteredCode {
+            code,
+            showing,
+            interface_id,
+        } = entered;
         let _operation = lock(&self.operation);
         self.require_open_app()?;
+        self.require_interface(&interface_id)?;
         self.spend_shown_code()?;
         self.require_idle()?;
-        let EnteredCode { code, showing } = entered;
-        self.start(PairingRole::Entering, Job::Enter { code, showing }, None)?;
+        let job = Job::Enter { code, showing };
+        self.start(PairingRole::Entering, job, None, &interface_id)?;
         Ok(self.status())
     }
 
@@ -554,9 +574,11 @@ impl PairingController {
         role: PairingRole,
         job: Job,
         ready: Option<mpsc::Sender<()>>,
+        interface_id: &str,
     ) -> Result<(), String> {
         let mut state = lock(&self.state);
         self.require_open_app()?;
+        opened_on(&state, interface_id)?;
         let (attempt, control) = begin_attempt(&mut state, role)?;
         let shared = self.state.clone();
         let spawn = std::thread::Builder::new()
@@ -654,6 +676,15 @@ impl PairingController {
 impl Drop for PairingController {
     fn drop(&mut self) {
         self.cancel();
+    }
+}
+
+/// The window's selected network must be the one pairing opened on.
+fn opened_on(state: &PairingState, interface_id: &str) -> Result<(), String> {
+    match state.interface_id.as_deref() {
+        None => Err(OPEN_FIRST.into()),
+        Some(opened) if opened == interface_id => Ok(()),
+        Some(_) => Err(OTHER_NETWORK.into()),
     }
 }
 
@@ -1233,8 +1264,12 @@ mod tests {
         assert!(controller.shutdown_ready());
         assert!(controller.open("physical-network".into(), false).is_err());
         assert!(controller.open("physical-network".into(), true).is_err());
-        assert!(controller.show_code().is_err());
-        assert!(controller.check_code("not-a-code").is_err());
+        assert!(controller.show_code("physical-network").is_err());
+        assert!(
+            controller
+                .check_code("not-a-code", "physical-network")
+                .is_err()
+        );
         assert!(
             controller
                 .forget(fixtures().2.peer().fingerprint())
@@ -1250,7 +1285,8 @@ mod tests {
         let queued = controller.clone();
         let (send, receive) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
-            send.send(queued.show_code().is_err()).unwrap();
+            send.send(queued.show_code("physical-network").is_err())
+                .unwrap();
         });
         controller.request_shutdown();
         drop(operation);
@@ -1283,7 +1319,10 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                controller.check_code(&typed).err().as_deref(),
+                controller
+                    .check_code(&typed, "fixture-only")
+                    .err()
+                    .as_deref(),
                 Some(message)
             );
         }
@@ -1295,12 +1334,18 @@ mod tests {
     #[test]
     fn showing_or_entering_needs_an_opened_identity() {
         let controller = PairingController::default();
-        assert_eq!(controller.show_code().err().as_deref(), Some(OPEN_FIRST));
+        assert_eq!(
+            controller.show_code("fixture-only").err().as_deref(),
+            Some(OPEN_FIRST)
+        );
         let code = PairingCode::generate(Ipv4Addr::new(192, 168, 1, 2))
             .unwrap()
             .display();
         assert_eq!(
-            controller.check_code(&code).err().as_deref(),
+            controller
+                .check_code(&code, "fixture-only")
+                .err()
+                .as_deref(),
             Some(OPEN_FIRST)
         );
         assert_eq!(controller.status().phase, "closed");
@@ -1648,6 +1693,44 @@ mod tests {
             state.view.message = READY.into();
         }
         controller
+    }
+
+    #[test]
+    fn show_and_enter_run_only_on_the_network_pairing_opened() {
+        let controller = opened_controller();
+        let code = PairingCode::generate(Ipv4Addr::new(192, 168, 1, 2))
+            .unwrap()
+            .display();
+        assert_eq!(
+            PairingController::default()
+                .require_interface("fixture-only")
+                .err()
+                .as_deref(),
+            Some(OPEN_FIRST)
+        );
+        assert!(controller.require_interface("fixture-only").is_ok());
+        lock(&controller.state).view.phase = "showing";
+        let generation = lock(&controller.state).generation;
+        assert_eq!(
+            controller.show_code("another-adapter").err().as_deref(),
+            Some(OTHER_NETWORK)
+        );
+        assert_eq!(
+            controller
+                .check_code(&code, "another-adapter")
+                .err()
+                .as_deref(),
+            Some(OTHER_NETWORK)
+        );
+        // The attempt itself is refused under the state lock, so no other attempt is touched.
+        let refused = controller.start(PairingRole::Showing, Job::Show, None, "another-adapter");
+        assert_eq!(refused.err().as_deref(), Some(OTHER_NETWORK));
+        let state = lock(&controller.state);
+        assert_eq!(state.view.phase, "showing", "a shown code is not spent");
+        assert_eq!(state.generation, generation);
+        assert!(state.attempt.is_none());
+        drop(state);
+        assert!(lock(&controller.worker).is_none());
     }
 
     #[test]

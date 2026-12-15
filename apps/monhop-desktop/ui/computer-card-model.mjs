@@ -1,20 +1,13 @@
 // Every decision a computer card makes about its arrangement viewport and its saved arrangements,
 // kept apart from the DOM so the rules are checked without a browser. The card only draws what it returns.
+import { joinNames } from "./arrangement-model.mjs";
+import { displayName, findComputer } from "./computers-model.mjs";
+import { isArrangement } from "./sharing-model.mjs";
 
-// Focus is restored by key across a re-render, so two rows of one computer must never share one.
-// The fingerprint's first bytes name the computer and a hash of the whole name names the row.
-export function layoutRowKey(fingerprint, name) {
-  return `${String(fingerprint ?? "").slice(0, 8)}-${hash(String(name ?? ""))}`;
-}
-
-// FNV-1a over the whole name: stable between renders, and short enough to keep the key well
-// under the 80 characters a focus key may use.
-function hash(value) {
-  let sum = 0x811c9dc5;
-  for (let index = 0; index < value.length; index += 1) {
-    sum = Math.imul(sum ^ value.charCodeAt(index), 0x01000193) >>> 0;
-  }
-  return sum.toString(36);
+// Focus and motion follow a row by key across a re-render, so the key is the row's whole identity:
+// its computer, its name and its set of computers, since one name can be saved for several sets.
+export function layoutRowKey(fingerprint, name, members = null) {
+  return `${fingerprint}-${JSON.stringify([String(name ?? ""), members ?? null])}`;
 }
 
 // The library hands back its oldest entry first; every surface shows the newest first.
@@ -107,32 +100,44 @@ const LOAD_BLOCKED = {
 // Load is drawn on every row. Over a live link with this computer it loads at once when the entry
 // fits; otherwise it opens Arrange with this computer and loads once that link is up, where the
 // draft decides whether it still fits. A blocked row says why; `hint` is for one that works.
-export function loadGate({ linked, canArrange, sessionActive = false, entry }) {
+// `group` is the connected group's computers; an entry made for another set never loads into it.
+export function loadGate({ linked, canArrange, sessionActive = false, entry, group = null }) {
   const blocked = (reason) => ({ enabled: false, arrange: !linked, reason, hint: "" });
   if (!entry?.layout) return blocked(LOAD_BLOCKED.misfit);
   if (linked)
-    return entry.fits === true
+    return entry.fits === true && madeFor(entry, group)
       ? { enabled: true, arrange: false, reason: "", hint: "" }
       : blocked(LOAD_BLOCKED.misfit);
   if (!canArrange) return blocked(LOAD_BLOCKED.unavailable);
   return { enabled: true, arrange: true, reason: "", hint: sessionActive ? ARRANGE_PAUSES : "" };
 }
 
-// The live link is with this computer: the view names its peer, else the computer in use.
-export function isLinkedWith(fingerprint, { connected, peerFingerprint = null, active = null }) {
-  return connected === true && Boolean(fingerprint) && (peerFingerprint ?? active) === fingerprint;
+function madeFor(entry, group) {
+  if (!Array.isArray(entry.members) || !Array.isArray(group) || !group.every(Boolean)) return true;
+  return entry.members.join(",") === group.toSorted().join(",");
+}
+
+// The live link is with this computer: the view names its peer or the group holds it, else the
+// computer in use.
+export function isLinkedWith(
+  fingerprint,
+  { connected, peerFingerprint = null, active = null, members = null },
+) {
+  if (connected !== true || !fingerprint) return false;
+  return (peerFingerprint ?? active) === fingerprint || Boolean(members?.includes(fingerprint));
 }
 
 // Delete takes two presses. One row across the whole app is armed at a time, named by its
-// computer and its exact arrangement, so the same name under another computer is never armed with it.
-export function isForgetArmed(armed, fingerprint, name) {
-  return armed?.fingerprint === fingerprint && armed?.name === name;
+// computer and its exact arrangement (name and set of computers), so the same name under another
+// computer or another set is never armed with it.
+export function isForgetArmed(armed, fingerprint, name, members = null) {
+  return armed?.fingerprint === fingerprint && isArrangement(armed, name, members);
 }
 
-export function pressForget(armed, fingerprint, name) {
-  return isForgetArmed(armed, fingerprint, name)
+export function pressForget(armed, fingerprint, name, members = null) {
+  return isForgetArmed(armed, fingerprint, name, members)
     ? { armed: null, forget: true }
-    : { armed: { fingerprint, name }, forget: false };
+    : { armed: { fingerprint, name, members }, forget: false };
 }
 
 // Reading a computer's list again replaces the entry the armed row named, so the confirm drops.
@@ -148,7 +153,16 @@ export function keepForgetArmed(armed, fingerprints) {
 // A list read again in the background keeps the confirm while the row it armed is still listed.
 export function keepForgetListed(armed, fingerprint, entries) {
   if (armed?.fingerprint !== fingerprint) return armed;
-  return entries.some((entry) => entry.name === armed.name) ? armed : null;
+  return entries.some((entry) => isArrangement(entry, armed.name, armed.members ?? null))
+    ? armed
+    : null;
+}
+
+// --- renaming ---------------------------------------------------------------
+
+// A rename's reply closes only the edit it was made from; another computer's edit opened meanwhile stays.
+export function renameEditAfter(edit, fingerprint) {
+  return edit?.renaming === fingerprint ? { renaming: null, draft: null } : edit;
 }
 
 // --- control switches --------------------------------------------------
@@ -167,14 +181,30 @@ export function memberPeerToLocal(control, fingerprint) {
   return control?.peerToLocal ?? true;
 }
 
+// A group of three or more sends every member's entry; a pair sends only its two directions.
+function isGroupControl(control) {
+  return Array.isArray(control?.members) && control.members.length > 0;
+}
+
+// Whether a member other than `fingerprint` may control the others, this computer's entry included.
+function otherMemberAllowed(control, fingerprint) {
+  return (
+    isGroupControl(control) &&
+    control.members.some((member) => member.fingerprint !== fingerprint && member.allowed)
+  );
+}
+
 // Two switches, one per direction. With no active record yet, both read on, matching what a fresh
-// setup turns on by default. The last enabled direction cannot be turned off here — pausing is how
-// sharing stops entirely — and both disable while a change to either is still syncing. `fingerprint`
-// picks one member's own direction out of a group's `control.members`; omitted, this is today's
-// single-peer pair.
+// setup turns on by default. Rust refuses only the change that leaves no member of the group allowed
+// to control, so that switch alone is disabled (pausing is how sharing stops entirely), and both
+// disable while a change to either is still syncing. `fingerprint` picks one member's own direction
+// out of a group's `control.members`; in a group each switch is that computer's permission over every
+// other computer, so its label says so. Omitted, this is today's single-peer pair.
 export function controlSwitchRows(control, localName, peerName, syncing, fingerprint) {
   const localToPeer = control?.localToPeer ?? true;
   const peerToLocal = memberPeerToLocal(control, fingerprint);
+  const anyPeerAllowed = control?.peerToLocal ?? true;
+  const group = isGroupControl(control);
   const isSyncing = syncing === true || control?.syncing === true;
   const row = (direction, label, checked, isLast) => ({
     direction,
@@ -186,15 +216,19 @@ export function controlSwitchRows(control, localName, peerName, syncing, fingerp
   return [
     row(
       "localToPeer",
-      `${localName} can control ${peerName}`,
+      group
+        ? `${localName} can control the other computers`
+        : `${localName} can control ${peerName}`,
       localToPeer,
-      localToPeer && !peerToLocal,
+      localToPeer && !anyPeerAllowed,
     ),
     row(
       "peerToLocal",
-      `${peerName} can control ${localName}`,
+      group
+        ? `${peerName} can control the other computers`
+        : `${peerName} can control ${localName}`,
       peerToLocal,
-      peerToLocal && !localToPeer,
+      peerToLocal && !localToPeer && !otherMemberAllowed(control, fingerprint),
     ),
   ];
 }
@@ -203,9 +237,11 @@ export function controlSwitchRows(control, localName, peerName, syncing, fingerp
 // `pending` is that computer's own read or forget still in flight, which locks its rows alone.
 export function layoutRows({
   fingerprint,
+  computers,
   entries,
   armed,
   linked,
+  group = null,
   canArrange,
   sessionActive,
   busy,
@@ -214,11 +250,34 @@ export function layoutRows({
   const locked = busy === true || pending === true;
   return newestFirst(entries).map((entry) => ({
     entry,
-    key: layoutRowKey(fingerprint, entry.name),
-    armed: isForgetArmed(armed, fingerprint, entry.name),
+    key: layoutRowKey(fingerprint, entry.name, entry.members),
+    group: layoutGroupNote(entry, fingerprint, computers),
+    armed: isForgetArmed(armed, fingerprint, entry.name, entry.members),
     disabled: locked,
-    load: loadGate({ linked, canArrange, sessionActive, entry }),
+    load: loadGate({ linked, canArrange, sessionActive, entry, group }),
   }));
+}
+
+// One name can be saved for several groups, so a row made with more computers than this one and
+// the local computer names them. This computer always belongs to the set, so it is not counted.
+export function layoutGroupNote(entry, fingerprint, computers) {
+  const members = Array.isArray(entry?.members) ? entry.members : [];
+  const extra = members.length - 2;
+  if (extra < 1) return "";
+  const items = computers?.items ?? [];
+  // Two computers of one name read apart by the start of their fingerprints.
+  const label = (computer) =>
+    items.filter((item) => displayName(item) === displayName(computer)).length > 1
+      ? `${displayName(computer)} (${computer.fingerprint.slice(0, 4).toUpperCase()})`
+      : displayName(computer);
+  const named = members
+    .filter((member) => member !== fingerprint)
+    .map((member) => (computers ? findComputer(computers, member) : null))
+    .filter(Boolean)
+    .map(label);
+  const unnamed = extra - named.length;
+  if (unnamed > 0) named.push(unnamed === 1 ? "another computer" : `${unnamed} other computers`);
+  return `Also with ${joinNames(named)}`;
 }
 
 // --- switching computers in and out -----------------------------------------

@@ -8,6 +8,7 @@ import { layoutChipStrip } from "./computer-card.mjs";
 import {
   button,
   el,
+  forgetSwap,
   ghostOf,
   handOffFocus,
   motionEase,
@@ -15,15 +16,22 @@ import {
   motionMs,
   stableLabel,
 } from "./dom.mjs";
+import { moved } from "./glide-model.mjs";
 import { MAX_ARRANGEMENT_NAME, normalizeArrangementName } from "./sharing-model.mjs";
 
 // A saved arrangement's drawing in its own units; the stylesheet sets the size it shows at.
 const THUMB_BOX = Object.freeze({ width: 44, height: 30 });
 const THUMB_INSET = 0.75;
-// Rows on their way out, which keep their place until they have closed.
+// Rows on their way out: out of the layout already, still drawn until they have closed.
 const leavingRows = new WeakSet();
-// Rows opening or closing; the menu sized by them follows them, so it never glides over them.
-const movingRows = new Set();
+// Each node's running slide and each row's running reveal, so the next update carries them on or
+// retargets them from where they are drawn.
+const slides = new WeakMap();
+const reveals = new WeakMap();
+// Lists drawing rows that are leaving past their own edge, each with the rows still leaving.
+const heldOpen = new WeakMap();
+// A row fully shown: nothing clipped off its bottom, fully opaque.
+const SHOWN = Object.freeze({ hidden: 0, opacity: 1 });
 
 // --- the menu ----------------------------------------------------------------
 
@@ -51,6 +59,19 @@ export function createCanvasMenu(pane, { onDismiss }) {
   let sizeGlide = null;
   // Counts what the menu has shown, so a press outside that opened something else leaves that open.
   let shownCount = 0;
+  // Whether the last press was a key, so a menu opened from the keyboard takes focus into itself.
+  let keyed = false;
+  // The page that asked for focus before it had a control to take it.
+  let focusFor = null;
+  document.addEventListener("keydown", () => (keyed = true), true);
+  document.addEventListener(
+    "pointerdown",
+    () => {
+      keyed = false;
+      focusFor = null;
+    },
+    true,
+  );
 
   // Rows that open or close resize the body as they go, and the surface, sized by it, follows them;
   // only the anchor point has to be worked out again.
@@ -61,14 +82,18 @@ export function createCanvasMenu(pane, { onDismiss }) {
   function show(next) {
     const opening = !open;
     const from = opening ? null : drawnSize();
-    if (opening || next.page !== current?.page || next.swap) shownCount += 1;
+    const replaced = !opening && (next.page !== current?.page || next.swap);
+    if (opening || replaced) shownCount += 1;
+    // What the menu showed before is put away, so nothing it was asking stays armed for later.
+    if (replaced) current.page.close?.();
     const write = () => {
       if (body.firstElementChild !== next.page.element) body.replaceChildren(next.page.element);
       next.update();
     };
-    if (!opening && (next.page !== current?.page || next.swap)) crossFade(write);
+    if (replaced) crossFade(write);
     else write();
     current = next;
+    if (focusFor && !opening && !replaced) queueMicrotask(focusWhenReady);
     root.dataset.kind = next.kind;
     surface.setAttribute("aria-label", next.label);
     if (!opening) {
@@ -76,6 +101,7 @@ export function createCanvasMenu(pane, { onDismiss }) {
       fitRoom();
       glideSize(from);
       place();
+      if (replaced) takeFocus(next);
       return;
     }
     open = true;
@@ -84,11 +110,41 @@ export function createCanvasMenu(pane, { onDismiss }) {
     place({ jump: !shown() });
     root.dataset.open = "true";
     listen(true);
+    takeFocus(next);
+  }
+
+  // A menu opened or switched from the keyboard takes focus into itself. The render that did it
+  // hands focus back to the opener first, so this runs after it. A page with no control to take it
+  // yet asks again on each render until one appears, focus leaves the opener, or the page goes.
+  function takeFocus(next) {
+    focusFor = keyed ? next.page : null;
+    if (focusFor) queueMicrotask(focusWhenReady);
+  }
+
+  function focusWhenReady() {
+    if (!focusFor) return;
+    const from = document.activeElement;
+    const waiting = !from || from === document.body || from.closest?.(current?.openers);
+    if (!open || current?.page !== focusFor || !waiting) {
+      focusFor = null;
+      return;
+    }
+    const control = firstControl();
+    if (!control) return;
+    focusFor = null;
+    control.focus({ preventScroll: true });
+  }
+
+  function firstControl() {
+    return Array.from(body.querySelectorAll("input, button")).find(
+      (node) => !node.disabled && !node.closest("[inert]") && node.getClientRects().length > 0,
+    );
   }
 
   function hide() {
     if (!open) return;
     open = false;
+    focusFor = null;
     handOffFocus(root, current?.returnFocus?.() ?? null);
     root.dataset.open = "false";
     root.inert = true;
@@ -161,25 +217,29 @@ export function createCanvasMenu(pane, { onDismiss }) {
     root.dataset.glide = "true";
   }
 
-  // Content written all at once glides the surface from the size it showed, a glide still running
-  // included, before the frame paints.
+  // New content glides the surface from the size it showed, a glide still running included, before
+  // the frame paints; one already heading for that size carries on. Rows slide and clip inside it
+  // on the same timing, so the surface is the only box that changes size as it goes.
   function glideSize(from) {
     const next = measure();
-    sizeGlide?.cancel();
-    if (!motionEnabled() || !shown() || movingRows.size || sameSize(from, next)) return;
-    const glide = surface.animate(
+    if (sizeGlide && sameSize(sizeGlide.to, next)) return;
+    sizeGlide?.animation.cancel();
+    sizeGlide = null;
+    if (!motionEnabled() || !shown() || sameSize(from, next)) return;
+    const animation = surface.animate(
       [
         { width: `${from.width}px`, height: `${from.height}px` },
         { width: `${next.width}px`, height: `${next.height}px` },
       ],
-      { duration: motionMs("--motion-base"), easing: motionEase("--ease-out") },
+      menuTiming(),
     );
+    const glide = { animation, to: next };
     sizeGlide = glide;
     const done = () => {
       if (sizeGlide === glide) sizeGlide = null;
     };
-    glide.addEventListener("finish", done);
-    glide.addEventListener("cancel", done);
+    animation.addEventListener("finish", done);
+    animation.addEventListener("cancel", done);
   }
 
   // What the menu showed fades out over it while the new content rises in.
@@ -269,35 +329,79 @@ function sameSize(a, b) {
 
 // --- rows --------------------------------------------------------------------
 
-// Keeps `list` holding one node per item in order, reusing each key's row: while `animate`
-// allows, a new row opens in place, a gone one closes out, one whose content changed height grows
-// or shrinks to it, and the rest slide from where they were.
-function syncRows(list, items, rows, { keyOf, create, update, animate }) {
-  const before = new Map();
-  if (animate)
-    for (const [key, row] of rows)
-      if (!leavingRows.has(row.node)) {
-        const { top, height } = row.node.getBoundingClientRect();
-        before.set(key, { top, height });
-      }
+// Menu motion runs on one timing, so rows, what follows them and the surface move in step.
+function menuTiming() {
+  return { duration: motionMs("--motion-base"), easing: motionEase("--ease-out") };
+}
+
+// An update reads where every child of `containers` is drawn before it writes anything; `rows`
+// names the containers that hold rows. syncRows records what came, left and came back on it, and
+// playMotion animates all of it from one more read once everything is written.
+function measureMotion(containers, rows) {
+  const places = new Map();
+  for (const container of containers)
+    for (const [node, place] of placesIn(container, false)) places.set(node, place);
+  const scrolls = new Set(rows.filter((list) => list.scrollHeight - list.clientHeight > 1));
+  return { containers, rows: new Set(rows), places, scrolls, entered: [], left: [], revived: [] };
+}
+
+// Each visible child's top within its container, and its height as laid out. `layout` leaves out
+// the child's own slide, giving where it rests; without it, where it is drawn now.
+function placesIn(container, layout) {
+  const places = new Map();
+  if (!container.isConnected || !container.getClientRects().length) return places;
+  const origin = container.getBoundingClientRect().top;
+  for (const node of container.children) {
+    if (!node.getClientRects().length) continue;
+    const top = node.getBoundingClientRect().top - origin;
+    places.set(node, {
+      top: layout ? top - drawnShift(node) : top,
+      height: Number.parseFloat(getComputedStyle(node).height) || 0,
+    });
+  }
+  return places;
+}
+
+// Keeps `list` holding one node per item in order, reusing each key's row. With `motion`, a gone
+// row leaves the layout at once and closes where it is, a returning one reopens, and new ones are
+// recorded to open; without it, rows come and go at once. `dispose(row)` lets go of what a row
+// gone for good kept elsewhere; `settled()` runs once a closing row has gone.
+function syncRows(list, items, rows, { keyOf, create, update, motion, dispose, settled }) {
   const kept = new Set(items.map(keyOf));
   for (const [key, row] of rows)
     if (!kept.has(key) && !leavingRows.has(row.node)) {
-      if (!animate) {
+      const height = motion?.places.get(row.node)?.height ?? 0;
+      if (!height) {
         row.node.remove();
         rows.delete(key);
-      } else
-        closeRow(row, () => {
+        dispose?.(row);
+        continue;
+      }
+      leave(row, height);
+      holdOpen(list, row.node, motion);
+      motion.left.push({
+        row,
+        height,
+        done: () => {
           if (rows.get(key) !== row || !leavingRows.has(row.node)) return;
           row.node.remove();
           rows.delete(key);
-        });
+          release(list, row.node);
+          dispose?.(row);
+          settled?.();
+        },
+      });
     }
   let cursor = list.firstChild;
   for (const item of items) {
     const key = keyOf(item);
     let row = rows.get(key);
-    if (row && leavingRows.has(row.node)) revive(row);
+    if (row && leavingRows.has(row.node)) {
+      stay(row);
+      release(list, row.node);
+      if (motion) motion.revived.push(row);
+      else stopReveal(row.node);
+    }
     const fresh = !row;
     if (fresh) {
       row = create(item);
@@ -307,90 +411,132 @@ function syncRows(list, items, rows, { keyOf, create, update, animate }) {
     while (cursor && cursor !== row.node && leavingRows.has(cursor)) cursor = cursor.nextSibling;
     if (cursor === row.node) cursor = cursor.nextSibling;
     else list.insertBefore(row.node, cursor);
-    if (fresh && animate) openRow(row);
-  }
-  if (!animate) return;
-  // Resized first, so the rows below are measured from where the resize starts.
-  for (const [key, { height }] of before) {
-    const row = rows.get(key);
-    if (row && !leavingRows.has(row.node) && !movingRows.has(row.motion)) resizeRow(row, height);
-  }
-  for (const [key, { top }] of before) {
-    const row = rows.get(key);
-    if (!row || leavingRows.has(row.node)) continue;
-    // `top` included a slide still running, so the new place is read without it.
-    row.slide?.cancel();
-    const shift = top - row.node.getBoundingClientRect().top;
-    if (Math.abs(shift) < 0.5) continue;
-    row.slide = row.node.animate(
-      [{ transform: `translateY(${shift}px)` }, { transform: "translateY(0)" }],
-      { duration: motionMs("--motion-base"), easing: motionEase("--ease-out") },
-    );
+    if (fresh && motion) motion.entered.push(row);
   }
 }
 
-// A row opens to its height and fades in, clipped while it grows.
-function openRow(row) {
-  const height = row.node.offsetHeight;
-  row.node.style.overflow = "clip";
-  row.motion?.cancel();
-  row.motion = row.node.animate(
-    [
-      { height: "0px", opacity: 0 },
-      { height: `${height}px`, opacity: 1 },
-    ],
-    { duration: motionMs("--motion-base"), easing: motionEase("--ease-out") },
-  );
-  track(row.motion, () => row.node.style.removeProperty("overflow"));
-}
-
-function resizeRow(row, from) {
-  const to = row.node.getBoundingClientRect().height;
-  if (Math.abs(to - from) < 0.5) return;
-  row.node.style.overflow = "clip";
-  row.motion = row.node.animate([{ height: `${from}px` }, { height: `${to}px` }], {
-    duration: motionMs("--motion-base"),
-    easing: motionEase("--ease-out"),
-  });
-  track(row.motion, () => row.node.style.removeProperty("overflow"));
-}
-
-function closeRow(row, after) {
+// A row on its way out gives its place back at once, by a negative margin as tall as it is, so
+// what follows slides up while it closes over the spot it held.
+function leave(row, height) {
   leavingRows.add(row.node);
   row.node.inert = true;
-  row.node.style.overflow = "clip";
-  row.motion?.cancel();
-  row.motion = row.node.animate(
-    [
-      { height: `${row.node.offsetHeight}px`, opacity: 1 },
-      { height: "0px", opacity: 0 },
-    ],
-    { duration: motionMs("--motion-base"), easing: motionEase("--ease-in-out"), fill: "forwards" },
-  );
-  track(row.motion, after);
+  row.node.dataset.exit = "true";
+  row.node.style.marginBottom = `${-height}px`;
 }
 
-// A row asked back while it closes reopens from the height and fade it reached.
-function revive(row) {
+function stay(row) {
   leavingRows.delete(row.node);
   row.node.inert = false;
-  const height = row.node.getBoundingClientRect().height;
-  const { opacity } = getComputedStyle(row.node);
-  row.motion?.cancel();
-  row.node.style.overflow = "clip";
-  row.motion = row.node.animate(
-    [
-      { height: `${height}px`, opacity },
-      { height: `${row.node.offsetHeight}px`, opacity: 1 },
-    ],
-    { duration: motionMs("--motion-base"), easing: motionEase("--ease-out") },
-  );
-  track(row.motion, () => row.node.style.removeProperty("overflow"));
+  delete row.node.dataset.exit;
+  row.node.style.removeProperty("margin-bottom");
 }
 
-function track(motion, after) {
-  movingRows.add(motion);
-  motion.finished.then(after, () => {}).finally(() => movingRows.delete(motion));
+// A list clips what it holds, so one with rows leaving draws them past its edge until they have
+// closed; a list that scrolls keeps its clip and its scroll position.
+function holdOpen(list, node, motion) {
+  const leaving = heldOpen.get(list) ?? new Set();
+  if (!leaving.size && motion.scrolls.has(list)) return;
+  if (!leaving.size) list.style.overflow = "visible";
+  leaving.add(node);
+  heldOpen.set(list, leaving);
+}
+
+function release(list, node) {
+  const leaving = heldOpen.get(list);
+  if (!leaving?.delete(node) || leaving.size) return;
+  heldOpen.delete(list);
+  list.style.removeProperty("overflow");
+}
+
+// Once an update has written everything, one read finds where each measured node rests now. New
+// rows open, gone ones close, returning ones reopen from what they showed, a row that grew shows
+// its new part, and every node that moved slides from where it was drawn. Only transform, clip-path
+// and opacity animate, on the same timing as the surface around them.
+function playMotion(motion) {
+  const after = new Map();
+  for (const container of motion.containers)
+    for (const [node, place] of placesIn(container, true))
+      after.set(node, { ...place, row: motion.rows.has(container) });
+  const changed = new Set([...motion.entered, ...motion.revived].map((row) => row.node));
+  for (const row of motion.entered) {
+    const height = after.get(row.node)?.height ?? 0;
+    if (height) reveal(row.node, { hidden: height, opacity: 0 }, SHOWN);
+  }
+  for (const row of motion.revived) reveal(row.node, revealState(row.node), SHOWN);
+  for (const { row, height, done } of motion.left)
+    reveal(row.node, revealState(row.node), { hidden: height, opacity: 0 }, done);
+  for (const [node, before] of motion.places) {
+    const place = after.get(node);
+    if (!place) continue;
+    const grown = place.height - before.height;
+    if (place.row && moved(grown, 0) && grown > 0 && !changed.has(node) && !reveals.has(node))
+      reveal(node, { hidden: grown, opacity: 1 }, SHOWN);
+    slide(node, before.top, place.top);
+  }
+}
+
+// A node drawn at `drawnTop` that now rests at `restTop` slides between them; one already sliding
+// to that same place carries on, and one sent elsewhere sets off from where it is drawn.
+function slide(node, drawnTop, restTop) {
+  const running = slides.get(node);
+  if (running?.animation.playState === "running" && !moved(running.to, restTop)) return;
+  running?.animation.cancel();
+  slides.delete(node);
+  const from = drawnTop - restTop;
+  if (!moved(from, 0)) return;
+  const animation = node.animate(
+    { transform: [`translateY(${from}px)`, "translateY(0)"] },
+    menuTiming(),
+  );
+  const record = { animation, from, to: restTop };
+  slides.set(node, record);
+  animation.addEventListener("finish", () => {
+    if (slides.get(node) === record) slides.delete(node);
+  });
+}
+
+// How far a node's running slide holds it from where it rests, read from the slide's own timing.
+function drawnShift(node) {
+  const record = slides.get(node);
+  if (record?.animation.playState !== "running") return 0;
+  return record.from * (1 - (record.animation.effect.getComputedTiming().progress ?? 1));
+}
+
+// Clips a row from its bottom edge and fades it between two states; `done` runs once it lands,
+// and a reveal that lands anywhere but fully shown holds there until then.
+function reveal(node, from, to, done = null) {
+  stopReveal(node);
+  const animation = node.animate(
+    [
+      { clipPath: `inset(0 0 ${from.hidden}px 0)`, opacity: from.opacity },
+      { clipPath: `inset(0 0 ${to.hidden}px 0)`, opacity: to.opacity },
+    ],
+    { ...menuTiming(), fill: to === SHOWN ? "none" : "forwards" },
+  );
+  const record = { animation, from, to };
+  reveals.set(node, record);
+  animation.addEventListener("finish", () => {
+    if (reveals.get(node) !== record) return;
+    reveals.delete(node);
+    done?.();
+  });
+}
+
+function stopReveal(node) {
+  reveals.get(node)?.animation.cancel();
+  reveals.delete(node);
+}
+
+// What a row's running reveal draws now, read from its timing, so a reversal never blinks.
+function revealState(node) {
+  const record = reveals.get(node);
+  const progress = record?.animation.effect.getComputedTiming().progress;
+  if (progress === null || progress === undefined) return SHOWN;
+  const { from, to } = record;
+  return {
+    hidden: from.hidden + (to.hidden - from.hidden) * progress,
+    opacity: from.opacity + (to.opacity - from.opacity) * progress,
+  };
 }
 
 function setText(node, value) {
@@ -475,18 +621,22 @@ export function createSavedPage(actions) {
       input.focus({ preventScroll: true });
       return;
     }
+    // A listed name is replaced only when asked for, which the button says as Replace.
+    const replace = names.has(name);
     input.value = "";
     syncSave();
-    void actions().saveArrangement(name);
+    void actions().saveArrangement(name, replace);
   }
 
-  function arm(name) {
-    armed = name;
+  // A Delete waits for its second press under the entry's whole identity, its set of computers
+  // included, so another entry of the same name never inherits it.
+  function arm(key) {
+    armed = key;
     for (const row of rows.values()) markArmed(row);
   }
 
   function markArmed(row) {
-    const on = row.item?.name === armed;
+    const on = row.item?.key === armed;
     if (on) row.node.dataset.armed = "true";
     else delete row.node.dataset.armed;
     row.remove.dataset.variant = on ? "destructive" : "ghost";
@@ -525,22 +675,46 @@ export function createSavedPage(actions) {
     // Loading shows the arrangement on the canvas, so the menu steps aside for it.
     main.addEventListener("click", () => {
       if (!row.item?.loadable) return;
-      actions().loadSavedArrangement(row.item.name);
+      actions().loadSavedArrangement(row.item.name, row.item.entry?.members ?? null);
       actions().closeCanvasMenu();
     });
     overwrite.addEventListener("click", () => {
-      if (row.item?.overwritable) void actions().saveArrangement(row.item.name);
+      if (row.item?.overwritable) void actions().saveArrangement(row.item.name, true);
     });
     remove.addEventListener("click", () => {
       if (!row.item || busy) return;
-      if (armed !== row.item.name) {
-        arm(row.item.name);
+      if (armed !== row.item.key) {
+        arm(row.item.key);
         return;
       }
       arm(null);
-      void actions().deleteArrangement(row.item.name);
+      // Names repeat across sets of computers, so the delete names the set too.
+      void actions().deleteArrangement(row.item.name, row.item.entry.members ?? null);
     });
     return row;
+  }
+
+  // The note for an empty list fades in where the list was, over rows still closing there, and a
+  // copy of it fades out where it stood as the first row opens over that spot.
+  function showEmpty(on, motion, place) {
+    if (on === !empty.hidden) return;
+    if (!on && place) {
+      const ghost = ghostOf(empty);
+      ghost.classList.add("canvas-menu-ghost");
+      ghost.style.top = `${place.top}px`;
+      ghost.style.left = `${place.left}px`;
+      ghost.style.width = `${place.width}px`;
+      element.append(ghost);
+      const out = ghost.animate([{ opacity: revealState(empty).opacity }, { opacity: 0 }], {
+        ...menuTiming(),
+        fill: "forwards",
+      });
+      out.addEventListener("finish", () => ghost.remove());
+      out.addEventListener("cancel", () => ghost.remove());
+    }
+    stopReveal(empty);
+    empty.hidden = !on;
+    if (on && motion) reveal(empty, { hidden: 0, opacity: 0 }, SHOWN);
   }
 
   function updateRow(row, item) {
@@ -574,6 +748,15 @@ export function createSavedPage(actions) {
   return {
     element,
     update(next) {
+      const motion = next.animate ? measureMotion([element, list], [list]) : null;
+      const gap =
+        !next.items.length && rows.size
+          ? Number.parseFloat(getComputedStyle(element).rowGap) || 0
+          : 0;
+      const emptyPlace =
+        motion && next.items.length && !empty.hidden
+          ? { top: empty.offsetTop, left: empty.offsetLeft, width: empty.offsetWidth }
+          : null;
       busy = next.busy;
       savable = next.savable;
       tones = next.tones;
@@ -581,18 +764,32 @@ export function createSavedPage(actions) {
       syncSave();
       input.disabled = !savable;
       setText(count, next.items.length ? String(next.items.length) : "");
-      // The hint only says what blocks saving; saving under a listed name replaces it.
+      // The hint only says what blocks saving: the list still loading, or displays that do not touch.
       note.hidden = next.busy || next.canSave;
-      setText(note, "Arrange the displays so they touch, then save them under a name.");
-      if (armed && !next.items.some((item) => item.name === armed)) armed = null;
+      setText(
+        note,
+        next.listed === false
+          ? "Saving turns on once the saved arrangements have loaded."
+          : "Arrange the displays so they touch, then save them under a name.",
+      );
+      if (armed && !next.items.some((item) => item.key === armed)) armed = null;
       syncRows(list, next.items, rows, {
-        keyOf: (item) => item.name,
+        keyOf: (item) => item.key,
         create: createRow,
         update: updateRow,
-        animate: next.animate,
+        motion,
+        dispose: (row) => forgetSwap(`${row.item.key}-menu-fits`),
+        settled: () => {
+          if (!list.firstChild) list.style.removeProperty("margin-bottom");
+        },
       });
       for (const row of rows.values()) if (row.item) markArmed(row);
-      empty.hidden = next.items.length > 0;
+      // Rows still closing with none staying keep the list in the flow; it gives its gap back as
+      // well, so the note takes the list's place and nothing moves once they have gone.
+      if (!next.items.length && list.firstChild) list.style.marginBottom = `${-gap}px`;
+      else list.style.removeProperty("margin-bottom");
+      showEmpty(!next.items.length, motion, emptyPlace);
+      if (motion) playMotion(motion);
     },
     close() {
       if (armed) arm(null);
@@ -674,7 +871,7 @@ export function createDisplaysPage(actions) {
   const sections = new Map();
   let busy = false;
 
-  function updateSection(section, data, animate) {
+  function updateSection(section, data, motion) {
     section.node.dataset.tone = data.tone;
     setText(section.label, data.label);
     section.rowsBox.setAttribute("aria-label", `${data.label} displays`);
@@ -682,8 +879,15 @@ export function createDisplaysPage(actions) {
       keyOf: (row) => row.id,
       create: createRow,
       update: updateRow,
-      animate,
+      motion,
     });
+  }
+
+  // Every block of the page, each section and each section's rows move as one FLIP.
+  function measured() {
+    const shown = Array.from(sections.values(), (section) => section.node);
+    const lists = Array.from(sections.values(), (section) => section.rowsBox);
+    return measureMotion([element, sectionsBox, ...shown, ...lists], lists);
   }
 
   function createRow() {
@@ -737,6 +941,7 @@ export function createDisplaysPage(actions) {
   return {
     element,
     update(next) {
+      const motion = next.animate ? measured() : null;
       busy = next.busy;
       element.dataset.scoped = String(next.scoped);
       const only = next.scoped ? next.sections[0] : null;
@@ -753,11 +958,12 @@ export function createDisplaysPage(actions) {
           sections.set(data.key, section);
         }
         section.node.hidden = false;
-        updateSection(section, data, next.animate);
+        updateSection(section, data, motion);
         if (cursor === section.node) cursor = cursor.nextSibling;
         else sectionsBox.insertBefore(section.node, cursor);
       }
       for (const [key, section] of sections) if (!seen.has(key)) section.node.hidden = true;
+      if (motion) playMotion(motion);
     },
   };
 }

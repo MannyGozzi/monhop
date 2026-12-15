@@ -4,9 +4,25 @@ All notable changes to MonHop are recorded here. The format follows Keep a Chang
 
 ## [Unreleased]
 
+### Changed
+
+- Crossing to the other computer takes a shorter push. Pushing the pointer against a shared edge now crosses after 150 units of movement instead of 250, about 40 percent less. Pushes that used to stop just short now cross, and a light bump against the edge still stays on the same screen. The computer whose mouse or trackpad you use needs this version.
+
 ### Fixed
 
+- The pointer no longer seems stuck on the Mac when you come back with the PC's mouse, when one monitor is cabled to both computers. Such a monitor can report a different model number on each of its inputs, so MonHop treated its two inputs as two monitors and could put the PC's pointer on the input that was showing the Mac. MonHop now recognizes the monitor by its maker, serial number and name. If you arranged your screens in an earlier version, open Arrange once and choose which computer that monitor shows.
 - A Windows key no longer stays held after a keyboard shortcut from another app, such as a dictation app's Ctrl + Windows hotkey. Some apps swallow the key's release and send their own copy, and MonHop ignored that copy, so it kept the Windows key down for the rest of the session. On a Mac that key acts as Control, so every left click became a right click and typed keys became Control shortcuts, and back on the PC typed keys became Windows shortcuts. MonHop now treats another app's release as the key coming up, as Windows does. Only the Windows PC needs this version.
+- Saving an arrangement under a name that already exists now replaces it only when you choose Replace. A save made while the saved list was still loading could replace an arrangement you could not see.
+- Choosing which computer a shared monitor shows no longer brings back a display you had taken out of the arrangement.
+- Pairing now runs only on the network shown on screen. After switching networks, Show code and Enter code could still start on the previous one.
+- Dragging a computer in Arrange no longer jumps back when a status update arrives during the drag, and Delete and Load in the Saved menu act on the right arrangement when two sets of computers use the same name.
+- Animations in Arrange, the Saved menu, computer labels and buttons now carry on from where they are when something interrupts them, instead of jumping or starting over, and turning on Reduce motion finishes any animation that is running. The window also does less work per frame while dragging and while it updates in the background.
+- Keyboard focus stays on the control you were using when the window refreshes, and a menu opened from the keyboard moves focus into it.
+- A group of three computers can now open Arrange the first time, and Apply, Load and Delete work for it. Apply says how many connected computers receive the layout, and one that is offline gets it when it connects.
+
+### Security
+
+- Updated serde_json to 1.0.157, the library that reads MonHop's saved settings and arrangement records, to fix a stack overflow on deeply nested input and two input-checking gaps (RUSTSEC-2026-0650, RUSTSEC-2026-0649, RUSTSEC-2026-0659).
 
 ## [0.2.24] - 2026-11-26
 

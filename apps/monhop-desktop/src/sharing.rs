@@ -2563,12 +2563,13 @@ impl SharingController {
         revision: &str,
         name: &str,
         layout: LayoutRequest,
+        replace: bool,
     ) -> Result<Vec<ArrangementView>, String> {
         let (record, _) = self.connected_record(revision, layout)?;
         let mut library = ArrangementLibrary::load(path).map_err(|_| ARRANGEMENTS_UNREADABLE)?;
         let members = record.member_keys();
         library
-            .upsert(name, record)
+            .save_named(name, record, replace)
             .map_err(|error| error.message().to_owned())?;
         save_library(path, &library)?;
         Ok(library.views(&members, &self.known_displays()))
@@ -5637,11 +5638,11 @@ pub(crate) mod tests {
         live_fixture(&mut lock(&controller.state)).inspection = Some(inspected);
         assert!(
             controller
-                .save_arrangement(&path, "3", "Desk", layout.clone())
+                .save_arrangement(&path, "3", "Desk", layout.clone(), false)
                 .is_err()
         );
         let listed = controller
-            .save_arrangement(&path, "4", " Desk ", layout.clone())
+            .save_arrangement(&path, "4", " Desk ", layout.clone(), false)
             .unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!((listed[0].name.as_str(), listed[0].crossings), ("Desk", 1));
@@ -5661,13 +5662,25 @@ pub(crate) mod tests {
             ],
             hidden: vec![],
         });
+        // Saving over a name needs Replace, and a refused save changes nothing.
+        assert_eq!(
+            controller
+                .save_arrangement(&path, "4", "Desk", layout.clone(), false)
+                .err()
+                .as_deref(),
+            Some(crate::arrangement_library::LibraryError::Exists.message())
+        );
+        assert_ne!(
+            controller.arrangements(&path).unwrap()[0].layout.as_ref(),
+            Some(&layout)
+        );
         let replaced = controller
-            .save_arrangement(&path, "4", "Desk", layout.clone())
+            .save_arrangement(&path, "4", "Desk", layout.clone(), true)
             .unwrap();
         assert_eq!(replaced.len(), 1);
         assert_eq!(replaced[0].layout.as_ref(), Some(&layout));
         controller
-            .save_arrangement(&path, "4", "Couch", layout.clone())
+            .save_arrangement(&path, "4", "Couch", layout.clone(), false)
             .unwrap();
         let listed = controller.arrangements(&path).unwrap();
         assert_eq!(listed.len(), 2);

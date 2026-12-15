@@ -108,28 +108,54 @@ export function sharedMonitors(local, peer) {
 // The N-computer generalization of `sharedMonitors`: every copy of a monitor cabled to more than one
 // member, in member order. `members` is the same `{key, displays}` list `computerGroups` takes. Copies
 // pair by their exact key. A monitor can report another product code on each input it is cabled
-// through (a Dell's DisplayPort and HDMI ports), so copies left unpaired pair by vendor, real serial
-// and name, named by the lowest of their keys.
+// through (a Dell's DisplayPort and HDMI ports), so copies left unpaired match by vendor, real serial
+// and name: they join the one exact group whose every copy matches so, or else pair among themselves,
+// named by the lowest of their keys. A display whose exact key repeats on its own member matches
+// neither way, which keeps every monitor id unique.
 export function sharedMonitorsAcross(members) {
   const list = (Array.isArray(members) ? members : []).filter(
     (member) => typeof member?.key === "string" && member.key,
   );
+  const rank = new Map(list.map((member, index) => [member.key, index]));
   const exact = copiesBy(list, exactIdentity);
-  const paired = new Set(exact.flatMap(({ copies }) => copies.map((copy) => copy.display)));
-  const loose = copiesBy(list, looseIdentity, (display) => !paired.has(display));
-  return [
-    ...exact.map(({ identity, copies }) => ({ monitor: identity, copies })),
-    ...loose.map(({ copies }) => ({
-      monitor: copies.map((copy) => copy.display.monitor).toSorted()[0],
-      copies,
-    })),
-  ];
+  const pairs = exact.groups
+    .filter(({ copies }) => copies.length > 1)
+    .map(({ identity, copies }) => ({ monitor: identity, copies }));
+  const paired = new Set(pairs.flatMap(({ copies }) => copies.map((copy) => copy.display)));
+  const loose = copiesBy(
+    list,
+    looseIdentity,
+    (display) => !paired.has(display) && !exact.repeated.has(display),
+  );
+  const loosePairs = [];
+  for (const { identity, copies } of loose.groups) {
+    const matching = pairs.filter((pair) =>
+      pair.copies.every((copy) => looseIdentity(copy.display) === identity),
+    );
+    // Only a pair whose members each show this identity once takes more copies: a second display
+    // with it leaves which one matches unclear, and no member can then contribute twice.
+    if (
+      matching.length === 1 &&
+      matching[0].copies.every((copy) => !loose.repeated.has(copy.display))
+    )
+      matching[0].copies = [...matching[0].copies, ...copies].toSorted(
+        (a, b) => rank.get(a.key) - rank.get(b.key),
+      );
+    else if (copies.length > 1)
+      loosePairs.push({
+        monitor: copies.map((copy) => copy.display.monitor).toSorted()[0],
+        copies,
+      });
+  }
+  return [...pairs, ...loosePairs];
 }
 
-// Each member's displays grouped across members by `identity`. A value repeated within one member
-// identifies none of its displays, and only displays `eligible` accepts join a group.
+// Each member's displays grouped across members by `identity`, a group per value. A value repeated
+// within one member identifies none of its displays (`repeated`), and only displays `eligible`
+// accepts join a group.
 function copiesBy(members, identity, eligible = () => true) {
   const byIdentity = new Map();
+  const repeated = new Set();
   for (const member of members) {
     const displays = Array.isArray(member.displays) ? member.displays : [];
     const counts = new Map();
@@ -139,14 +165,18 @@ function copiesBy(members, identity, eligible = () => true) {
     }
     for (const display of displays) {
       const value = identity(display);
-      if (!value || counts.get(value) !== 1 || !eligible(display)) continue;
-      if (!byIdentity.has(value)) byIdentity.set(value, []);
-      byIdentity.get(value).push({ key: member.key, display });
+      if (!value) continue;
+      if (counts.get(value) !== 1) repeated.add(display);
+      else if (eligible(display)) {
+        if (!byIdentity.has(value)) byIdentity.set(value, []);
+        byIdentity.get(value).push({ key: member.key, display });
+      }
     }
   }
-  return [...byIdentity]
-    .filter(([, copies]) => copies.length > 1)
-    .map(([value, copies]) => ({ identity: value, copies }));
+  return {
+    groups: [...byIdentity].map(([value, copies]) => ({ identity: value, copies })),
+    repeated,
+  };
 }
 
 function exactIdentity(display) {
@@ -178,11 +208,13 @@ export function hiddenDisplays(local, peer, chosen = null) {
   return oneCopyEach(local, peer, () => "peer");
 }
 
-// One copy of every shared monitor leaves, trying `first(pair)`'s side before the other.
+// One copy of every shared monitor leaves, trying `first(pair)`'s side before the other; none leaves
+// where it names no side.
 function oneCopyEach(local, peer, first) {
   const keep = keeper(local, peer);
   for (const pair of sharedMonitors(local, peer)) {
     const side = first(pair);
+    if (!side) continue;
     const other = side === "local" ? "peer" : "local";
     if (!keep.hide(side, pair[side].id)) keep.hide(other, pair[other].id);
   }
@@ -240,14 +272,17 @@ function keeperAcross(members) {
 }
 
 // A stored layout lists the displays it left out. One saved before displays could be marked not in
-// use only shows which copy of a shared monitor its links touch.
+// use only shows which copy of a shared monitor its links touch. Links on both copies predate knowing
+// they are one monitor, so both stay and which computer shows it is left to choose.
 export function hiddenFromLayout(layout, local, peer) {
   const chosen = layout?.arrangement?.hidden;
   if (Array.isArray(chosen)) return hiddenDisplays(local, peer, chosen);
   const used = new Set((layout?.links ?? []).flatMap((link) => [link.fromDisplay, link.toDisplay]));
-  return oneCopyEach(local, peer, (pair) =>
-    used.has(pair.peer.id) && !used.has(pair.local.id) ? "local" : "peer",
-  );
+  return oneCopyEach(local, peer, (pair) => {
+    const linked = SIDES.filter((side) => used.has(pair[side].id));
+    if (linked.length === SIDES.length) return null;
+    return linked[0] === "peer" ? "local" : "peer";
+  });
 }
 
 // What one side draws: its hidden copies gone, the displays standing for a shared monitor marked.

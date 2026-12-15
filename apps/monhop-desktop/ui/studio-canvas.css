@@ -157,7 +157,8 @@
 .seam-knob[data-tone="off"], [data-live="false"] .seam-knob { box-shadow: 0 0 0 var(--canvas-handle-stroke) var(--hairline-strong); color: var(--subtle-foreground); }
 .seam-glyph { width: calc(var(--seam-knob-size) / 2); height: calc(var(--seam-knob-size) / 2); fill: none; stroke: currentColor; stroke-linecap: round; stroke-linejoin: round; stroke-width: var(--canvas-handle-glyph); }
 .seam-knob[data-axis="h"] .seam-glyph { rotate: 90deg; }
-.seam-pulse { position: absolute; top: 0; left: 0; width: var(--seam-knob-size); height: var(--seam-knob-size); margin: calc(var(--seam-knob-size) / -2) 0 0 calc(var(--seam-knob-size) / -2); border-radius: 50%; box-shadow: 0 0 0 var(--canvas-seam-pulse-ring) var(--primary); pointer-events: none; animation: live-ring var(--canvas-seam-pulse) var(--ease-out) both; }
+/* Only the pulse's keyframes show the ring, so one cancelled mid-flight leaves nothing drawn. */
+.seam-pulse { position: absolute; top: 0; left: 0; width: var(--seam-knob-size); height: var(--seam-knob-size); margin: calc(var(--seam-knob-size) / -2) 0 0 calc(var(--seam-knob-size) / -2); border-radius: 50%; box-shadow: 0 0 0 var(--canvas-seam-pulse-ring) var(--primary); opacity: 0; pointer-events: none; animation: live-ring var(--canvas-seam-pulse) var(--ease-out) both; }
 /* The light: a soft streak runs the length of a working crossing, then rests. */
 .seam-bar::after { content: ""; position: absolute; top: 0; left: 0; width: 100%; height: var(--canvas-seam-flow-length); background: linear-gradient(transparent, var(--canvas-seam-highlight), transparent); opacity: 0; transform: translateY(-110%); transition: opacity var(--motion-slow) var(--ease-out); }
 .seam-bar[data-axis="h"]::after { width: var(--canvas-seam-flow-length); height: 100%; background: linear-gradient(90deg, transparent, var(--canvas-seam-highlight), transparent); transform: translateX(-110%); }

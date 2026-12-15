@@ -104,11 +104,15 @@ export function turnGlyph(glyph, key, busy) {
 // Loops on nodes a render rebuilds run on the document clock, so a rebuild never restarts one: a busy
 // glyph from when its work started (turnGlyph), any other spinner or pulse from the clock's origin.
 const CLOCK_LOOPS = new Set(["spin", "notice-dot"]);
+// The elements styles.css runs those loops on; asking only them spares a render with none on screen
+// the style pass a document-wide getAnimations() forces.
+const CLOCK_LOOP_NODES = ".spin, .spinner, .notice-dot";
 
 export function phaseLoops(root = document) {
-  if (typeof root.getAnimations !== "function") return;
+  const looping = root.querySelectorAll?.(CLOCK_LOOP_NODES) ?? [];
+  if (!looping.length || typeof looping[0].getAnimations !== "function") return;
   const period = motionMs("--loop-spin");
-  for (const animation of root.getAnimations()) {
+  for (const animation of [...looping].flatMap((node) => node.getAnimations())) {
     if (!CLOCK_LOOPS.has(animation.animationName)) continue;
     const { spinStart, spinEnd } = animation.effect?.target?.dataset ?? {};
     const start = spinStart === undefined ? 0 : Number(spinStart);
@@ -354,6 +358,15 @@ const EXIT_EASE = "--ease-in-out";
 
 // The one reduced-motion query all UI motion reads.
 export const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
+// Turned on mid-motion, every change lands at once: what is still playing jumps to its end.
+reducedMotion.addEventListener?.("change", () => {
+  if (!reducedMotion.matches) return;
+  // Slider glides drive a target-less timing animation the document cannot list.
+  for (const key of sliderGlides.keys()) landSlider(key);
+  if (typeof document.getAnimations !== "function") return;
+  for (const animation of document.getAnimations())
+    if (Number.isFinite(animation.effect?.getComputedTiming().endTime)) animation.finish();
+});
 
 // UI motion runs only when it is wanted and on screen.
 // A block built fresh, such as a Settings page shown again, lands as it is: everything built inside
@@ -384,6 +397,23 @@ export function handOffFocus(container, target) {
 }
 
 // Where focus a render saw on `node` belongs once an inert container around it handed it off.
+// The control that had focus, when the render kept it, still open and still named the same;
+// otherwise its replacement by id or focus key, which another control may share.
+export function refocusTarget({ node, id, focusKey }, root = document) {
+  if (
+    node?.isConnected &&
+    !node.closest("[inert]") &&
+    (id ? node.id === id : node.dataset.focusKey === focusKey)
+  )
+    return node;
+  if (id) return document.getElementById(id);
+  return (
+    [...root.querySelectorAll("[data-focus-key]")].find(
+      (candidate) => candidate.dataset.focusKey === focusKey,
+    ) ?? null
+  );
+}
+
 export function handedOffFocus(node) {
   for (let at = node.closest("[inert]"); at; at = at.parentElement?.closest("[inert]") ?? null)
     if (focusHandoffs.has(at)) return focusHandoffs.get(at);
@@ -454,10 +484,12 @@ function dimLook(node) {
   ].join("|");
 }
 
-export function captureDims(root) {
+// `skip` is a part the render leaves out of sight, such as the canvas Settings covers.
+export function captureDims(root, skip = null) {
   const drawn = new Map();
   if (!motionEnabled()) return drawn;
   for (const node of root.querySelectorAll(DIMMABLE)) {
+    if (skip?.contains(node)) continue;
     const key = dimKey(node);
     if (key && node.getClientRects().length)
       drawn.set(key, {
@@ -469,9 +501,12 @@ export function captureDims(root) {
   return drawn;
 }
 
-export function followDims(root, drawn) {
+// Every style is read before the first fade starts, so the reads cost one style pass in all.
+export function followDims(root, drawn, skip = null) {
   if (!drawn.size || !motionEnabled()) return;
+  const starts = [];
   for (const node of root.querySelectorAll(DIMMABLE)) {
+    if (skip?.contains(node)) continue;
     const key = dimKey(node);
     const last = drawn.get(key);
     // A kept node transitions on its own.
@@ -494,17 +529,21 @@ export function followDims(root, drawn) {
     // One already fading in some other way keeps that motion.
     if (target.getAnimations().some(fadesOpacity)) continue;
     if (follow === "carry") {
-      dimFades.set(key, { ...running, animation: copyAnimation(running.animation, target) });
+      starts.push(() =>
+        dimFades.set(key, { ...running, animation: copyAnimation(running.animation, target) }),
+      );
       continue;
     }
     dimFades.delete(key);
     if (follow !== "fade") continue;
-    const animation = target.animate(
-      { opacity: [last.opacity, resting] },
-      { duration: motionMs("--motion-fast"), easing: motionEase() },
-    );
-    dimFades.set(key, { animation, from: last.opacity, to: resting });
+    starts.push((timing) => {
+      const animation = target.animate({ opacity: [last.opacity, resting] }, timing);
+      dimFades.set(key, { animation, from: last.opacity, to: resting });
+    });
   }
+  if (!starts.length) return;
+  const timing = { duration: motionMs("--motion-fast"), easing: motionEase() };
+  for (const start of starts) start(timing);
 }
 
 // A determinate bar whose fill scales on the compositor. A render rebuilds the bar, so the fill
@@ -561,7 +600,8 @@ export function swap(key, node, signature, { block = false, scale = true } = {})
       leavers.push({ node: entry.ghost, from: drawnMidEnter(entry.live), at: now });
   }
   entry.leavers = leavers;
-  entry.ghost = node.cloneNode(true);
+  // Copied only once it leaves (ghostOf), so a render that changes nothing clones nothing.
+  entry.ghost = node;
   entry.live = null;
   motionMemory.set(key, entry);
   const wrapper = el(block ? "div" : "span", { className: "swap", children: [node] });
@@ -582,6 +622,23 @@ export function swap(key, node, signature, { block = false, scale = true } = {})
 // A keyed swap whose container was put away starts over, with nothing left to fade out.
 export function forgetSwap(key) {
   motionMemory.delete(key);
+}
+
+// Everything motion remembers under keys that start with `prefix`, for a block gone for good (a
+// forgotten computer's inspector): its detached nodes and timings are let go.
+export function forgetMotion(prefix) {
+  dropMotion((key) => key.startsWith(prefix));
+}
+
+// Every record whose key names `fragment` anywhere, such as a computer's fingerprint.
+export function forgetMotionAbout(fragment) {
+  if (fragment) dropMotion((key) => key.includes(fragment));
+}
+
+function dropMotion(matches) {
+  for (const memory of [motionMemory, spins, stateSignatures, dimFades, progressFills])
+    for (const key of memory.keys()) if (matches(key)) memory.delete(key);
+  for (const key of stableLabelsShown.keys()) if (matches(key)) stableLabelsShown.delete(key);
 }
 
 // Read only while its own enter runs: asking the node for its animations would force a layout.
@@ -637,18 +694,42 @@ export function sinceChanged(key, signature) {
 }
 
 // A label that switches between `labels` without changing its control's width, so nothing beside the
-// control jumps: every label shares one cell, only `current` shows, and a change cross-fades.
+// control jumps: every label shares one cell and only `current` shows. A label may be a control
+// that takes turns with others. A change fades every label from what was drawn at that moment, so
+// a change landing mid-fade carries on from there instead of jumping.
+const stableLabelsShown = new Map();
+
+// The label last built is held weakly, so one that left the page is never kept alive here.
+function drawnOpacities(shown, count) {
+  const node = shown.node?.deref();
+  const children = node?.isConnected ? [...node.children] : [];
+  if (children.length === count)
+    return children.map((child) => Number(getComputedStyle(child).opacity));
+  return Array.from({ length: count }, (_, index) => (index === shown.current ? 1 : 0));
+}
+
 export function stableLabel(key, labels, current) {
-  const node = el("span", {
-    className: "stable-label",
-    children: labels.map((label, index) =>
-      el("span", {
-        text: label,
-        dataset: { current: String(index === current) },
-        attrs: { "aria-hidden": index === current ? null : "true" },
-      }),
-    ),
+  const last = stableLabelsShown.get(key);
+  const shown =
+    !last || last.current === current
+      ? (last ?? { current, from: null })
+      : { current, from: drawnOpacities(last, labels.length) };
+  const children = labels.map((label, index) => {
+    const child = typeof label === "string" ? el("span", { text: label }) : label;
+    const target = index === current ? 1 : 0;
+    child.dataset.current = String(index === current);
+    if (index === current) child.removeAttribute("aria-hidden");
+    else child.setAttribute("aria-hidden", "true");
+    const from = shown.from?.[index] ?? target;
+    if (from === target) delete child.dataset.fading;
+    else {
+      child.dataset.fading = "true";
+      child.style.setProperty("--label-from", String(from));
+    }
+    return child;
   });
+  const node = el("span", { className: "stable-label", children });
+  stableLabelsShown.set(key, { ...shown, node: new WeakRef(node) });
   const elapsed = sinceChanged(`label-${key}`, current);
   if (elapsed < motionMs("--motion-base")) {
     node.dataset.enter = "true";
@@ -664,11 +745,12 @@ const labelEnters = new WeakMap();
 
 export function setLabel(node, label) {
   if (node.textContent === label) return;
-  labelEnters.get(node)?.cancel();
-  labelEnters.delete(node);
   const parent = node.parentElement;
   const motion = Boolean(parent) && motionEnabled();
+  // Sampled before its running entrance is cancelled, so the copy leaves from where it was drawn.
   const ghost = motion && node.textContent ? labelGhost(node, parent) : null;
+  labelEnters.get(node)?.cancel();
+  labelEnters.delete(node);
   node.textContent = label;
   if (!motion) return;
   if (ghost) fitLabelGhost(ghost, parent);
@@ -809,24 +891,40 @@ export function sliderRow(
   const key = glide ? (focusKey ?? id ?? null) : null;
   if (key) glideSlider(key, value, draw);
   else draw(value);
+  // A cancelled drag saves nothing, not even through the change its release may still send; the
+  // next real press, key or step is the user's again.
+  let cancelledGesture = false;
+  for (const type of ["pointerdown", "keydown"])
+    input.addEventListener(type, () => {
+      cancelledGesture = false;
+    });
   input.addEventListener("input", () => {
+    cancelledGesture = false;
     const shown = Number(input.value);
     if (key) holdSlider(key, shown, draw);
     paint(shown);
     onInput?.(shown);
   });
-  input.addEventListener("change", () => onChange?.(Number(input.value)));
+  input.addEventListener("change", () => {
+    if (cancelledGesture) {
+      cancelledGesture = false;
+      return;
+    }
+    onChange?.(Number(input.value));
+  });
   if (key) {
     input.addEventListener("pointerdown", () => landSlider(key));
     input.addEventListener("keydown", (event) => {
       if (SLIDER_STEP_KEYS.has(event.key)) landSlider(key);
     });
   }
-  if (onDragStart) input.addEventListener("pointerdown", () => onDragStart());
-  // A release fires change after pointerup, so a render the drag held waits for it.
-  if (onDragEnd)
-    for (const event of ["pointerup", "pointercancel"])
-      input.addEventListener(event, () => setTimeout(onDragEnd));
+  // A cancelled drag saved nothing, so the slider goes back to the value it stands for.
+  const restore = () => {
+    if (key) holdSlider(key, value, draw);
+    draw(value);
+    cancelledGesture = true;
+  };
+  if (onDragStart || onDragEnd) followDrag(input, onDragStart, onDragEnd, restore);
   const tick =
     origin > min && origin < max
       ? el("span", { className: "slider-tick", attrs: { "aria-hidden": "true" } })
@@ -853,6 +951,43 @@ export function sliderRow(
       el("span", { className: "slider-control", children: [tick, input, readout, scale] }),
     ],
   });
+}
+
+// One drag per primary press, owned by its pointer and ended exactly once: by that pointer's
+// release, or cancelled by anything that takes it away (a cancel, lost capture, the window losing
+// focus or being hidden). A release fires change after pointerup, so the end waits a task for it.
+function followDrag(input, onDragStart, onDragEnd, restore) {
+  let owner = null;
+  const end = (cancelled) => {
+    if (owner === null) return;
+    owner = null;
+    window.removeEventListener("blur", cancel);
+    document.removeEventListener("visibilitychange", cancelIfHidden);
+    if (cancelled) restore();
+    setTimeout(() => onDragEnd?.({ cancelled }));
+  };
+  const cancel = () => end(true);
+  const cancelIfHidden = () => {
+    if (document.hidden) end(true);
+  };
+  const endOwn = (cancelled) => (event) => {
+    if (event.pointerId === owner) end(cancelled);
+  };
+  input.addEventListener("pointerdown", (event) => {
+    if (event.button !== 0 || event.isPrimary === false || owner !== null) return;
+    owner = event.pointerId;
+    try {
+      input.setPointerCapture(event.pointerId);
+    } catch {
+      // A pointer that already left keeps the drag on its other ends.
+    }
+    window.addEventListener("blur", cancel);
+    document.addEventListener("visibilitychange", cancelIfHidden);
+    onDragStart?.();
+  });
+  input.addEventListener("pointerup", endOwn(false));
+  input.addEventListener("pointercancel", endOwn(true));
+  input.addEventListener("lostpointercapture", endOwn(true));
 }
 
 // The keys a range input steps on; Tab, modifiers and the rest leave a glide running.

@@ -335,15 +335,21 @@ export function createDashboardArrangement(setup, names = {}) {
     root.append(message);
     return { element: root, hold() {}, refit() {}, update() {}, setCard() {}, cardTop: () => null };
   }
-  const members = memberPresentation(names, arrangement.groups.order);
+  const { order } = arrangement.groups;
   const seamCount = arrangement.seams.length;
+  const seamWords = arrangement.noCrossingYet
+    ? "No crossing yet."
+    : `${seamCount} saved display seam${seamCount === 1 ? "" : "s"}.`;
   return createPicture(
     {
       tiles: arrangement.tiles,
       seams: arrangement.seams,
-      members,
+      members: memberPresentation(names, order),
       ruler: true,
-      ariaLabel: `${joinLabels(members.map((member) => member.label))}. ${arrangement.noCrossingYet ? "No crossing yet." : `${seamCount} saved display seam${seamCount === 1 ? "" : "s"}.`}`,
+      describe: (current) => {
+        const labels = memberPresentation(current, order).map((member) => member.label);
+        return { labels, ariaLabel: `${joinLabels(labels)}. ${seamWords}` };
+      },
       legend: [
         ...(arrangement.tiles.some((tile) => tile.primary)
           ? [{ kind: "primary", label: "Primary display" }]
@@ -366,21 +372,17 @@ export function createLocalPicture(reported, names = {}) {
     if (names.motionKey) lastDrawn.delete(names.motionKey);
     return null;
   }
-  const name = label(names.local, "This computer");
+  const describe = (current) => {
+    const name = label(current.local, "This computer");
+    return { labels: [name], ariaLabel: `${name}'s displays` };
+  };
   return createPicture(
     {
       tiles,
       seams: [],
-      members: [
-        {
-          key: "local",
-          label: name,
-          platform: platform(names.localPlatform, "macos"),
-          tone: "local",
-        },
-      ],
+      members: [{ key: "local", platform: platform(names.localPlatform, "macos"), tone: "local" }],
       ruler: false,
-      ariaLabel: `${name}'s displays`,
+      describe,
       legend: tiles.some((tile) => tile.primary)
         ? [{ kind: "primary", label: "Primary display" }]
         : [],
@@ -393,7 +395,8 @@ export function createLocalPicture(reported, names = {}) {
 // that cannot be reached as offline. `names.quiet` lists members drawn quietly, and `names.slot`
 // ({title, detail}) adds the dashed place a computer still pairing will take. `names.live` says
 // whether sharing runs across the crossings; left out, they are drawn lit. `names.motion` carries
-// dom.mjs's motion helpers; without it the picture never moves.
+// dom.mjs's motion helpers; without it the picture never moves. `content.describe(names)` gives the
+// members' labels, in member order, and the picture's accessible name, so a rename relabels in place.
 function createPicture(content, names) {
   const root = document.createElement("figure");
   root.className = "dashboard-arrangement-preview";
@@ -405,7 +408,8 @@ function createPicture(content, names) {
   svg.classList.add("dashboard-arrangement-canvas");
   svg.setAttribute("preserveAspectRatio", "xMidYMid meet");
   svg.setAttribute("role", "img");
-  svg.setAttribute("aria-label", content.ariaLabel);
+  let described = content.describe(names);
+  svg.setAttribute("aria-label", described.ariaLabel);
   const paint = createTilePaint();
   const scene = svgNode("g");
   scene.classList.add("arrangement-scene");
@@ -416,9 +420,11 @@ function createPicture(content, names) {
 
   const motion = names.motion ?? null;
   const key = names.motionKey ?? null;
-  const labels = Object.fromEntries(content.members.map((member) => [member.key, member.label]));
+  let labels = labelsOf(content.members, described);
   const model = modelSignature(content.tiles, content.seams);
   let looks = pictureLooks(content, names);
+  // Each label's running fade, in or out, and the opacities it runs between.
+  const labelFades = new WeakMap();
   let slotCopy = names.slot ?? null;
   let card = names.card ?? 0;
   let drawn = null;
@@ -481,7 +487,7 @@ function createPicture(content, names) {
           platform: member.platform,
           side: member.key,
           tone: member.tone,
-          label: member.label,
+          label: labels[member.key],
           rect: groups[member.key],
           labelBox: boxes[member.key],
           paint,
@@ -502,6 +508,7 @@ function createPicture(content, names) {
         : null;
     if (ruler) ruler.dataset.motionId = "ruler";
     const slotNode = slot ? slotNodeFor(slot, fit, slotCopy, motion) : null;
+    const fading = drawn && motion?.enabled() ? takeFadingLabels() : [];
     scene.replaceChildren(groupsLayer, ...[slotNode, ruler].filter(Boolean));
     const state = {
       size,
@@ -520,6 +527,7 @@ function createPicture(content, names) {
     };
     playMotion(previous, visual, state, motion);
     drawn = state;
+    carryFadingLabels(fading, groupsLayer);
     if (key) lastDrawn.set(key, state);
     // Real text metrics need a laid-out canvas, so the estimated truncation is corrected on the next frame.
     if (typeof requestAnimationFrame === "function") requestAnimationFrame(() => refineText(svg));
@@ -534,41 +542,130 @@ function createPicture(content, names) {
     if (woke) seams.wake();
     const nextSlot = next.slot ?? null;
     looks = pictureLooks(content, next);
+    const renamed = relabel(content.describe(next));
     if (!drawn) return;
     if (JSON.stringify(nextSlot) !== JSON.stringify(slotCopy)) {
       slotCopy = nextSlot;
       draw(drawn.hold?.size ?? drawn.size, { force: true });
       return;
     }
-    restyle();
+    restyle(renamed);
   }
 
-  function restyle() {
+  // Takes new names for the members; returns the keys of the members whose label changed.
+  function relabel(next) {
+    const nextLabels = labelsOf(content.members, next);
+    const renamed = new Set(content.members.map((member) => member.key));
+    for (const member of renamed) if (nextLabels[member] === labels[member]) renamed.delete(member);
+    if (next.ariaLabel !== described.ariaLabel) svg.setAttribute("aria-label", next.ariaLabel);
+    described = next;
+    labels = nextLabels;
+    return renamed;
+  }
+
+  function restyle(renamed = new Set()) {
     const boxes = labelBoxes(drawn.groups, labels, drawn.size, LABEL_INSETS, looks.details);
     for (const node of scene.querySelectorAll(".arrangement-group")) {
       const member = node.dataset.group;
       setData(node, "state", looks.offline.has(member) ? "offline" : null);
       setData(node, "quiet", looks.quiet.has(member) ? "true" : null);
-      const shownLabel = node.querySelector(".arrangement-group-label");
+      if (renamed.has(member)) node.setAttribute("aria-label", labels[member]);
+      const shownLabel = node.querySelector(".arrangement-group-label:not([data-exit])");
       const was = drawn.boxes[member];
       const box = boxes[member];
       if (!shownLabel || !box) continue;
-      if (sameLabelPlace(was, box)) {
+      if (!renamed.has(member) && sameLabelPlace(was, box)) {
         const dot = shownLabel.querySelector(".arrangement-group-label-dot");
         if (dot && box.detail?.tone) dot.dataset.tone = box.detail.tone;
         continue;
       }
-      const replacement = createGroupLabelNode(labels[member], box, drawn.groups[member]);
-      replacement.dataset.motionId = `label:${member}`;
-      shownLabel.replaceWith(replacement);
-      if (motion?.enabled())
-        replacement.animate([{ opacity: 0 }, { opacity: 1 }], {
-          duration: motion.ms("--motion-base"),
-          easing: motion.ease("--ease-out"),
-        });
+      replaceLabel(shownLabel, member, box);
     }
     drawn.boxes = boxes;
     seams.restyle(seamOff);
+  }
+
+  // A label redrawn for new words cross-fades: the new one fades in while the one it replaces fades
+  // out from what it showed, a fade or the drawing's entrance still running included.
+  function replaceLabel(shownLabel, member, box) {
+    const replacement = createGroupLabelNode(labels[member], box, drawn.groups[member]);
+    replacement.dataset.motionId = `label:${member}`;
+    const { running, shown } = labelState(shownLabel);
+    running?.animation.cancel();
+    if (!motion?.enabled() || shown <= 0) {
+      shownLabel.replaceWith(replacement);
+      return;
+    }
+    shownLabel.before(replacement);
+    fadeLabel(replacement, 0, 1);
+    // The outgoing copy is no longer the member's label, so a later redraw never glides from it.
+    delete shownLabel.dataset.motionId;
+    shownLabel.dataset.exit = "true";
+    shownLabel.setAttribute("aria-hidden", "true");
+    fadeLabel(shownLabel, shown, 0);
+  }
+
+  // What a label shows now, and the fade or the drawing's entrance that runs on it.
+  function labelState(node) {
+    const drawing = drawn.animations.find(({ animation }) => animation.effect?.target === node);
+    const running =
+      labelFades.get(node) ?? (drawing ? { animation: drawing.animation, from: 0, to: 1 } : null);
+    const progress =
+      running?.animation.playState === "running"
+        ? running.animation.effect.getComputedTiming().progress
+        : null;
+    const shown =
+      progress === null || progress === undefined
+        ? 1
+        : running.from + (running.to - running.from) * progress;
+    return { running, shown };
+  }
+
+  // Labels mid cross-fade, taken off the scene a redraw replaces, each with what it shows now.
+  function takeFadingLabels() {
+    const fading = [];
+    for (const node of scene.querySelectorAll(".arrangement-group-label")) {
+      const fade = labelFades.get(node);
+      if (fade?.animation.playState !== "running") continue;
+      const member = node.closest(".arrangement-group")?.dataset.group;
+      fading.push({
+        member,
+        node,
+        shown: labelState(node).shown,
+        leaving: node.dataset.exit === "true",
+      });
+      fade.animation.cancel();
+    }
+    return fading;
+  }
+
+  // The redrawn labels carry on those fades from what they showed; an outgoing one comes along as a
+  // copy beside the member's new label.
+  function carryFadingLabels(fading, layer) {
+    for (const { member, node, shown, leaving } of fading) {
+      const group = Array.from(layer.children).find((child) => child.dataset.group === member);
+      const current = group?.querySelector(".arrangement-group-label:not([data-exit])");
+      if (!current) continue;
+      if (!leaving) {
+        fadeLabel(current, shown, 1);
+        continue;
+      }
+      const copy = node.cloneNode(true);
+      group.insertBefore(copy, current.nextSibling);
+      fadeLabel(copy, shown, 0);
+    }
+  }
+
+  function fadeLabel(node, from, to) {
+    const animation = node.animate([{ opacity: from }, { opacity: to }], {
+      duration: motion.ms("--motion-base"),
+      easing: motion.ease("--ease-out"),
+      fill: to === 0 ? "forwards" : "none",
+    });
+    labelFades.set(node, { animation, from, to });
+    if (to !== 0) return;
+    animation.addEventListener("finish", () => node.remove());
+    animation.addEventListener("cancel", () => node.remove());
   }
 
   // The card's height is known only once it is laid out; a new height moves the picture to make room.
@@ -588,6 +685,11 @@ function createPicture(content, names) {
     cardTop: () =>
       drawn && drawn.cardTop !== null ? Math.round(drawn.cardTop + (drawn.hold?.y ?? 0)) : null,
   };
+}
+
+// Each member's label by key, from `describe`'s labels in member order.
+function labelsOf(members, described) {
+  return Object.fromEntries(members.map((member, index) => [member.key, described.labels[index]]));
 }
 
 function canvasSize(stage) {

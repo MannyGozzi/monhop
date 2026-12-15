@@ -4,6 +4,7 @@ import { pairingStep, platformLabel } from "./pairing-model.mjs";
 import {
   arrangementForSharing,
   arrangementResetTarget,
+  arrangementsListed,
   canApplySetup,
   canLoadArrangement,
   canResetArrangement,
@@ -19,10 +20,11 @@ import {
   sharedMonitorChoices,
   storedLayoutTiles,
 } from "./sharing-model.mjs";
+import { isPlacement } from "./arrangement-model.mjs";
 import { createArrangementView } from "./arrangement-view.mjs";
 import { membersFromOptions } from "./arrangement-view-model.mjs";
 import { createCanvasMenu, createDisplaysPage, createSavedPage } from "./canvas-menus.mjs";
-import { displayOwner, displaySections } from "./canvas-menus-model.mjs";
+import { displayOwner, displaySections, savedEntryKey } from "./canvas-menus-model.mjs";
 import { GLIDE_MOTION, watchSize } from "./arrangement-render.mjs";
 import { newestFirst, resolveEnabledList } from "./computer-card-model.mjs";
 import { leaveSlot } from "./studio-model.mjs";
@@ -45,6 +47,7 @@ import {
   motionToken,
   note,
   platformIcon,
+  reducedMotion,
   setLabel,
   sinceChanged,
   stableLabel,
@@ -71,8 +74,10 @@ const SLOT_COPY = { title: "New computer", detail: "Its displays appear here" };
 let shown = null;
 let stageWatch = null;
 let escapePlatform = null;
-// The Apply bar, one node for the life of the window, and the height it was last laid out at.
+// The Apply bar and its parts, nodes for the life of the window, and the height it was last laid
+// out at.
 let dockBar = null;
+let dockParts = null;
 let dockHeight = 0;
 let dockSlide = null;
 // Where the bar's running slide is heading, in the pane's layout, which its slide does not move.
@@ -81,11 +86,13 @@ let dockLaidTop = null;
 // the label it showed last, which it keeps while it fades.
 let leaveHeld = false;
 let leaveLabel = 1;
-// The bar's controls still gliding to where the last render put them.
-let controlGlides = [];
+// The bar's controls still gliding to where the last render put them, by key: the node, its
+// animation, the offset it set off from and where in the bar it comes to rest.
+let controlGlides = new Map();
 // A bar rewritten this render, not measured yet: whether it was up already, and where it was drawn.
 let dockPending = null;
 let canvasStage = null;
+let canvasPane = null;
 // What the last frame drew, read before the render writes anything, so reading it forces no layout.
 let drawn = null;
 
@@ -110,6 +117,7 @@ export function captureCanvas() {
 // while the one leaving fades in the box it had.
 export function renderCanvas(nodes, ctx) {
   canvasStage = nodes.canvasStage;
+  canvasPane = nodes.canvasPane;
   watchStage(nodes.canvasStage);
   renderBanners(nodes.canvasBanners, ctx);
   const mode = canvasMode(ctx);
@@ -161,10 +169,19 @@ function holdLeaving(element) {
 // takes its final size in one layout; settleDock measures what it became.
 function renderDock(dock, ctx, mode) {
   if (!dockBar) {
+    dockParts = {
+      status: el("div", { className: "apply-bar-status" }),
+      drawers: el("div", { className: "apply-bar-drawers" }),
+      tools: el("div", { className: "apply-bar-tools" }),
+      actions: el("div", { className: "apply-bar-actions" }),
+    };
+    // The tools wrap as one group and the way out as another, so Apply never strays from Done.
+    dockParts.tools.append(dockParts.drawers);
     dockBar = el("div", {
       className: "apply-bar",
       dataset: { shown: "false" },
       attrs: { role: "region", "aria-label": "Arranging", "aria-hidden": "true" },
+      children: [dockParts.status, dockParts.tools, dockParts.actions],
     });
     dockBar.inert = true;
     dock.append(dockBar);
@@ -175,7 +192,7 @@ function renderDock(dock, ctx, mode) {
   const leave = leaveSlot({
     active: show,
     leavable: ctx.arrange.leavable,
-    applied: hasAppliedCurrentLayout(ctx.sharing),
+    applied: appliedDraft(ctx.sharing),
     held: leaveHeld,
   });
   leaveHeld = leave.holds;
@@ -194,7 +211,7 @@ function renderDock(dock, ctx, mode) {
     drawnTop: was ? (drawn?.dockTop ?? null) : null,
     controls: was ? (drawn?.controls ?? null) : null,
   };
-  bar.replaceChildren(...applyBarParts(ctx, mode, leave.slot));
+  writeBar(dockParts, ctx, mode, leave.slot);
   bar.dataset.shown = "true";
   bar.inert = false;
   bar.removeAttribute("aria-hidden");
@@ -249,20 +266,55 @@ function controlOffsets(bar) {
 }
 
 // A control this render moved within the bar glides over from where it was drawn, and one new to a
-// bar already up fades in where it lands. Read after the bar's own slide starts, as the controls are.
+// bar already up fades in where it lands. A glide still heading where its control rests carries on,
+// onto the rebuilt node if there is one. Read after the bar's own slide starts, as the controls are.
 function glideControls(drawnAt) {
-  for (const glide of controlGlides) glide.cancel();
-  controlGlides = [];
-  if (!drawnAt) return;
+  const running = controlGlides;
+  controlGlides = new Map();
   const timing = { duration: motionMs("--motion-base"), easing: motionEase("--ease-glide") };
-  for (const [key, { node, x, y }] of controlOffsets(dockBar)) {
+  for (const [key, { node, x, y }] of drawnAt ? controlOffsets(dockBar) : []) {
+    const glide = running.get(key);
+    running.delete(key);
+    const live = glide?.animation.playState === "running" ? glide : null;
+    const lift = live?.node === node ? glideOffset(live) : { x: 0, y: 0 };
+    const rest = { x: x - lift.x, y: y - lift.y };
+    if (live && !moved(live.rest.x, rest.x) && !moved(live.rest.y, rest.y)) {
+      controlGlides.set(key, live.node === node ? live : carryGlide(live, node));
+      continue;
+    }
+    live?.animation.cancel();
     const from = drawnAt.get(key);
-    if (!from) controlGlides.push(node.animate({ opacity: [0, 1] }, timing));
-    else if (moved(from.x, x) || moved(from.y, y))
-      controlGlides.push(
-        node.animate({ translate: [`${from.x - x}px ${from.y - y}px`, "0 0"] }, timing),
-      );
+    const shift = from ? { x: from.x - rest.x, y: from.y - rest.y } : null;
+    if (!shift)
+      controlGlides.set(key, {
+        node,
+        rest,
+        shift,
+        animation: node.animate({ opacity: [0, 1] }, timing),
+      });
+    else if (moved(shift.x, 0) || moved(shift.y, 0))
+      controlGlides.set(key, {
+        node,
+        rest,
+        shift,
+        animation: node.animate({ translate: [`${shift.x}px ${shift.y}px`, "0 0"] }, timing),
+      });
   }
+  for (const glide of running.values()) glide.animation.cancel();
+}
+
+// How far a running control glide holds its node from where it rests; a fade moves nothing.
+function glideOffset({ animation, shift }) {
+  if (!shift) return { x: 0, y: 0 };
+  const left = 1 - (animation.effect.getComputedTiming().progress ?? 1);
+  return { x: shift.x * left, y: shift.y * left };
+}
+
+// Copied before the old one is cancelled, which would clear the timing the copy starts from.
+function carryGlide(glide, node) {
+  const animation = copyAnimation(glide.animation, node);
+  glide.animation.cancel();
+  return { ...glide, node, animation };
 }
 
 // The bar keeps what it last showed while it sinks away, as a copy would, out of reach of focus.
@@ -276,7 +328,7 @@ function leaveDock(bar) {
   }
 }
 
-function canvasMode(ctx) {
+export function canvasMode(ctx) {
   const { arrange, sharing, studio, computers } = ctx;
   if (arrange.active)
     return isConnected(sharing) && hasEditableArrangement(sharing) ? "edit" : "waiting";
@@ -284,9 +336,19 @@ function canvasMode(ctx) {
   return studio.canvasComputer?.setup?.saved === true ? "saved" : "unarranged";
 }
 
+// Every computer of the connected group, this one included, has displays to draw, and they have a
+// place the editor can draw them at. Groups of more than two are keyed by fingerprint, so no member
+// name is assumed.
 function hasEditableArrangement(sharing) {
-  const arrangement = arrangementForSharing(sharing);
-  return Boolean(arrangement?.groups?.local && arrangement.groups?.peer);
+  const { groups, placement } = arrangementForSharing(sharing) ?? {};
+  const localKey = groupFromView(sharing.view)?.localKey;
+  return Boolean(
+    groups?.order?.length >= 2 &&
+    localKey &&
+    groups.order.includes(localKey) &&
+    groups.order.every((key) => groups.byKey[key]?.displays?.length) &&
+    isPlacement(groups, placement),
+  );
 }
 
 // Each computer's picture is its own view, so moving between computers cross-fades.
@@ -351,6 +413,13 @@ function showView(stage, view) {
   shown = view;
   if (leaving) riseIn(view.element);
 }
+
+// Reduced motion turned on mid-glide lands everything on the canvas, its bar and menus included.
+reducedMotion.addEventListener("change", () => {
+  if (!reducedMotion.matches || !canvasPane) return;
+  for (const animation of canvasPane.getAnimations({ subtree: true }))
+    if (Number.isFinite(animation.effect?.getComputedTiming().endTime)) animation.finish();
+});
 
 // Each view's rise, the one animation a view itself runs: asking the view would force a layout.
 const rises = new WeakMap();
@@ -545,18 +614,26 @@ function pairingLive(ctx) {
   return ctx.studio.selection.kind === "new" || ctx.pairing?.view?.phase === "showing";
 }
 
+// A view outlives renames and fresh reports of its computer, so each update reads the computer
+// again by fingerprint, falling back to the last one it saw.
+function followComputer(computer) {
+  let latest = computer;
+  return (context) => (latest = findComputer(context.computers, computer.fingerprint) ?? latest);
+}
+
 function savedView(ctx) {
-  const computer = ctx.studio.canvasComputer;
+  const currentComputer = followComputer(ctx.studio.canvasComputer);
   const element = el("div", { className: "canvas-view", dataset: { view: "saved" } });
   const toast = el("p", {
     className: "canvas-toast",
     attrs: { role: "status" },
-    children: [badge("Applied on both computers", "success", "check"), el("span")],
+    children: [el("span"), el("span")],
   });
   let setupKey = null;
   let picture = null;
   let latest = ctx;
-  const pictureNames = (context) => {
+  let toastWords = null;
+  const pictureNames = (context, computer) => {
     const peer = peerStatus(context, computer);
     return {
       local: localName(context),
@@ -570,14 +647,14 @@ function savedView(ctx) {
     };
   };
   function draw(context, stage = null) {
-    const current = findComputer(context.computers, computer.fingerprint) ?? computer;
+    const current = currentComputer(context);
     const key = JSON.stringify(current.setup ?? null);
-    const names = pictureNames(context);
+    const names = pictureNames(context, current);
     if (key !== setupKey || !picture?.update) {
       setupKey = key;
       const next = createDashboardArrangement(current.setup, {
         ...names,
-        motionKey: `canvas-${computer.fingerprint}-layout`,
+        motionKey: `canvas-${current.fingerprint}-layout`,
         stage: stage ?? stageSize(element.parentElement ?? element),
         motion: MOTION,
       });
@@ -591,6 +668,12 @@ function savedView(ctx) {
     // Until it is mounted the picture waits for the stage size the render measures.
     if (picture) draw(context);
     const applied = hasAppliedLayout(context.sharing) && !isSessionStatus(context.status);
+    // Named while shown only, so the words never change under the toast's fade.
+    const words = `Applied on ${everyComputer(context.sharing)}`;
+    if (applied && words !== toastWords) {
+      toastWords = words;
+      toast.firstElementChild.replaceWith(badge(words, "success", "check"));
+    }
     toast.lastElementChild.textContent = applied
       ? `Sharing with ${context.peerName} starts in a moment.`
       : "";
@@ -608,14 +691,18 @@ function savedView(ctx) {
 }
 
 // A canvas without an arrangement draws this computer's own displays above a card that says what
-// comes next. `card(context)` builds that card; `slot(context)` names the place still empty.
+// comes next. `card(context)` builds that card; `slot(context)` names the place still empty. A
+// card's `refresh(node)` updates it in place and returns true when its words changed, which may
+// change its height.
 function pictureView(ctx, { view, card, slot }) {
   const host = el("div", { className: "canvas-picture" });
   const element = el("div", { className: "canvas-view", dataset: { view }, children: [host] });
   let cardHeight = CARD_ESTIMATE;
   let latest = ctx;
-  // A card replaced on screen, measured once the render is written.
+  // A card replaced or rewritten on screen, measured once the render is written.
   let cardMoved = false;
+  let cardRewritten = false;
+  let cardGlide = null;
   const pictureNames = (context) => ({
     local: localName(context),
     localPlatform: localPlatformOf(context),
@@ -632,13 +719,39 @@ function pictureView(ctx, { view, card, slot }) {
     const top = picture?.cardTop();
     if (top !== null && top !== undefined) element.style.setProperty("--canvas-card-y", `${top}px`);
   }
-  function measureCard() {
+  // A card still gliding is measured lifted off its glide, which carries on when its target stands.
+  function measureCard({ glide = false } = {}) {
+    const panel = cardNode?.firstElementChild ?? null;
+    const running = cardGlide?.panel === panel ? cardGlide.animation : null;
+    const shownHeight = running ? panel.getBoundingClientRect().height : cardHeight;
+    if (running) running.effect.target = null;
     const height = cardNode?.isConnected ? cardNode.offsetHeight : 0;
+    if (running) running.effect.target = panel;
     if (height > 0 && Math.abs(height - cardHeight) >= 1) {
+      if (glide) glideCard(panel, shownHeight, height);
       cardHeight = height;
       picture?.setCard(height);
     }
     placeCard();
+  }
+  // A card rewritten in place grows or shrinks to its new height as it moves, clipped meanwhile.
+  function glideCard(panel, from, to) {
+    cardGlide?.animation.cancel();
+    if (!panel || !motionEnabled() || !moved(from, to)) return;
+    panel.style.overflow = "hidden";
+    const animation = panel.animate([{ height: `${from}px` }, { height: `${to}px` }], {
+      duration: motionMs("--motion-slow"),
+      easing: motionEase("--ease-out"),
+    });
+    const glide = { panel, animation };
+    cardGlide = glide;
+    const done = () => {
+      if (cardGlide !== glide) return;
+      cardGlide = null;
+      panel.style.removeProperty("overflow");
+    };
+    animation.addEventListener("finish", done);
+    animation.addEventListener("cancel", done);
   }
   function draw(context, size = null) {
     const reported = context.state.snapshot?.displays ?? [];
@@ -672,7 +785,11 @@ function pictureView(ctx, { view, card, slot }) {
       }
       cardNode = next;
       cardMoved = displaysKey !== null;
-    } else built.refresh?.(cardNode.firstElementChild);
+      cardRewritten = false;
+    } else if (built.refresh?.(cardNode.firstElementChild)) {
+      cardMoved = displaysKey !== null;
+      cardRewritten = cardMoved;
+    }
     placeCard();
   }
   update(ctx);
@@ -693,7 +810,8 @@ function pictureView(ctx, { view, card, slot }) {
     settle: () => {
       if (!cardMoved) return;
       cardMoved = false;
-      measureCard();
+      measureCard({ glide: cardRewritten });
+      cardRewritten = false;
     },
     hold: (size) => {
       picture?.hold(size);
@@ -758,27 +876,31 @@ function emptyView(ctx) {
 }
 
 function unarrangedView(ctx) {
-  const computer = ctx.studio.canvasComputer;
+  const currentComputer = followComputer(ctx.studio.canvasComputer);
+  const { fingerprint } = ctx.studio.canvasComputer;
+  const body = (context) =>
+    `Place ${displayName(currentComputer(context))}'s displays next to this computer's, so the pointer crosses where you expect.`;
   return pictureView(ctx, {
     view: "unarranged",
-    slot: () => ({ title: displayName(computer), detail: "Not placed yet" }),
+    slot: (context) => ({ title: displayName(currentComputer(context)), detail: "Not placed yet" }),
     card: (context) => {
       const arrange = button("Arrange displays", {
         iconName: "monitor",
         disabled: context.busy || !context.studio.canArrange,
         focusKey: "canvas-arrange",
-        onClick: () => context.actions.arrangeWith(computer.fingerprint),
+        onClick: () => context.actions.arrangeWith(fingerprint),
       });
       return {
         key: "unarranged",
-        node: placeholder({
-          title: "Not arranged yet",
-          body: `Place ${displayName(computer)}'s displays next to this computer's, so the pointer crosses where you expect.`,
-          actions: [arrange],
-        }),
+        node: placeholder({ title: "Not arranged yet", body: body(context), actions: [arrange] }),
+        // A rename rewrites the sentence in place, so the card keeps its button and its focus.
         refresh: (node) => {
           const control = node.querySelector('[data-focus-key="canvas-arrange"]');
           if (control) control.disabled = context.busy || !context.studio.canArrange;
+          const sentence = node.querySelector(":scope > p");
+          if (!sentence || sentence.textContent === body(context)) return false;
+          sentence.textContent = body(context);
+          return true;
         },
       };
     },
@@ -807,7 +929,9 @@ function waitingView(ctx) {
     });
     return { element, update() {} };
   }
-  const computer = ctx.studio.canvasComputer;
+  const currentComputer = ctx.studio.canvasComputer
+    ? followComputer(ctx.studio.canvasComputer)
+    : () => null;
   return pictureView(ctx, {
     view: "waiting",
     slot: (context) => ({ title: context.peerName, detail: "Its displays appear once connected" }),
@@ -820,7 +944,8 @@ function waitingView(ctx) {
         node: stateCard({
           id: "canvas-waiting",
           tone,
-          iconName: tone === "error" ? "triangle-alert" : platformIcon(computer?.platform),
+          iconName:
+            tone === "error" ? "triangle-alert" : platformIcon(currentComputer(context)?.platform),
           title,
           detail: status.detail,
         }),
@@ -867,7 +992,7 @@ function resetControl({ sharing, actions, busy }) {
     enabled,
     hint:
       target?.origin === "applied"
-        ? "Go back to the arrangement applied on both computers"
+        ? `Go back to the arrangement applied on ${everyComputer(sharing)}`
         : "Go back to the default side-by-side placement",
     apply: () => {
       if (target) actions.resetArrangement();
@@ -876,8 +1001,9 @@ function resetControl({ sharing, actions, busy }) {
 }
 
 // Apply and the way out, the editor's own Reset and Fit, and the saved arrangements and the
-// displays in use a press away in menus over the canvas.
-function applyBarParts(ctx, mode, leave) {
+// displays in use a press away in menus over the canvas. The bar's parts stay put, so the editor's
+// controls never leave the document between renders and keep their focus.
+function writeBar(parts, ctx, mode, leave) {
   const { sharing, canvasMenu } = ctx;
   const applying = sharing.pending?.kind === "apply" || isSyncing(sharing);
   const editing = mode === "edit";
@@ -892,27 +1018,22 @@ function applyBarParts(ctx, mode, leave) {
           : null,
       ]
     : [];
-  return [
-    el("div", {
-      className: "apply-bar-status",
-      children: [statusCell(ctx, editing), noteLine(editing ? sharing.message : "")],
-    }),
-    // The tools wrap as one group and the way out as another, so Apply never strays from Done.
-    el("div", {
-      className: "apply-bar-tools",
-      children: [
-        el("div", { className: "apply-bar-drawers", children: toggles }),
-        editing ? live?.controls : null,
-      ],
-    }),
-    el("div", {
-      className: "apply-bar-actions",
-      children: [
-        leave ? leaveButton(ctx, applying, leave === "gone") : null,
-        applyButton(ctx, editing, applying),
-      ],
-    }),
-  ];
+  parts.status.replaceChildren(
+    ...[statusCell(ctx, editing), noteLine(editing ? sharing.message : "")].filter(Boolean),
+  );
+  parts.drawers.replaceChildren(...toggles.filter(Boolean));
+  const controls = (editing && live?.controls) || null;
+  const shownControls = parts.drawers.nextElementSibling;
+  if (shownControls !== controls) {
+    shownControls?.remove();
+    if (controls) parts.tools.append(controls);
+  }
+  parts.actions.replaceChildren(
+    ...[
+      leave ? leaveButton(ctx, applying, leave === "gone") : null,
+      applyButton(ctx, editing, applying),
+    ].filter(Boolean),
+  );
   function menuToggle(context, kind, label, count = 0) {
     const open = canvasMenu?.kind === kind && !canvasMenu.display;
     const toggle = button("", {
@@ -992,17 +1113,19 @@ function applyButton({ sharing, actions, busy }, editing, applying) {
     focusKey: "displays-apply",
     onClick: actions.applySetup,
   });
-  apply.append(stableLabel("displays-apply", APPLY_LABELS, applying ? 1 : 0));
+  const labels = [`Apply on ${everyComputer(sharing)}`, "Applying…"];
+  apply.append(stableLabel("displays-apply", labels, applying ? 1 : 0));
   return apply;
 }
 
 // The status cross-fades between its states in one cell that keeps the height of the longest line
 // this mode can show, so a change of state never resizes the bar under the canvas.
 function statusCell(ctx, editing) {
-  const copy = editing ? [STATUS_COPY.unchanged, STATUS_COPY.moved] : [STATUS_COPY.waiting];
+  const words = statusCopy(ctx.sharing);
+  const copy = editing ? [words.unchanged, words.moved] : [words.waiting];
   const line = editing
     ? syncStatus(ctx, draftChanged)
-    : el("p", { className: "progress-line", text: STATUS_COPY.waiting });
+    : el("p", { className: "progress-line", text: words.waiting });
   return el("div", {
     className: "apply-bar-sync",
     children: [
@@ -1076,12 +1199,47 @@ let live = null;
 let draftChanged = false;
 const LEAVE_LABELS = ["Cancel", "Done", "Discard changes"];
 const NOTE_KEY = "apply-bar-note";
-const APPLY_LABELS = ["Apply on both computers", "Applying…"];
-const STATUS_COPY = {
-  waiting: "Sharing is paused while you arrange. Apply turns on once both computers connect.",
-  unchanged: "Apply saves this arrangement on both computers.",
-  moved: "You moved displays. Apply to use this arrangement on both computers.",
-};
+// Apply reaches the computers connected now, so the words name only those. One offline is carried
+// with the displays it showed last and is sent the newer arrangement once it connects again.
+function everyComputer(sharing) {
+  const { total, connected } = groupReach(sharing);
+  if (connected < total) return `the ${connected} connected computers`;
+  return total > 2 ? `all ${total} computers` : "both computers";
+}
+
+// A view is replaced, never changed, so each one is counted once however many words ask.
+const groupReaches = new WeakMap();
+function groupReach({ view }) {
+  if (!view) return { total: 0, connected: 0 };
+  let reach = groupReaches.get(view);
+  if (!reach) {
+    const group = groupFromView(view);
+    const order = group?.order ?? [];
+    const connected = order.filter((key) => group.byKey[key].live !== false).length;
+    reach = { total: order.length, connected };
+    groupReaches.set(view, reach);
+  }
+  return reach;
+}
+
+function groupSize(sharing) {
+  return groupReach(sharing).total;
+}
+
+function statusCopy(sharing) {
+  const all = everyComputer(sharing);
+  const { total, connected } = groupReach(sharing);
+  const offline = total - connected;
+  const later =
+    offline > 0
+      ? ` ${offline === 1 ? "The offline one gets it once it connects" : "The offline ones get it once they connect"}.`
+      : "";
+  return {
+    waiting: `Sharing is paused while you arrange. Apply turns on once ${total > 2 ? "another computer connects" : "both computers connect"}.`,
+    unchanged: `Apply saves this arrangement on ${all}.${later}`,
+    moved: `You moved displays. Apply to use this arrangement on ${all}.${later}`,
+  };
+}
 
 // Today's exactly-two-computer options (`localPlatform`/`peerPlatform`/`localLabel`/`peerLabel`) for
 // up to two members, unchanged; past that the picture needs a member per computer, so this instead
@@ -1129,7 +1287,15 @@ function labelTones(ctx, options) {
   return Object.fromEntries(keys.map((key) => [key, { tone }]));
 }
 
-// What the editor is fed on each render.
+// What the editor is fed on each render, worked out once however many places ask for it.
+const editorStates = new WeakMap();
+
+function editorStateOf(ctx) {
+  let state = editorStates.get(ctx);
+  if (!state) editorStates.set(ctx, (state = editorState(ctx)));
+  return state;
+}
+
 function editorState(ctx) {
   const { sharing, actions, busy } = ctx;
   const reset = resetControl(ctx);
@@ -1156,7 +1322,7 @@ function editorState(ctx) {
 
 // The editor for these computers, made again only when they change, so its Reset and Fit are in
 // hand before the Apply bar that carries them is laid out.
-function editorFor(ctx, state = editorState(ctx)) {
+function editorFor(ctx, state = editorStateOf(ctx)) {
   if (live?.key === state.key) return live;
   releaseEditor();
   const { setup, handlers, arrangement, shared, selectedDisplay, labelDetails, reset } = state;
@@ -1180,7 +1346,7 @@ function editorFor(ctx, state = editorState(ctx)) {
 
 function liveEditor(ctx) {
   const { actions } = ctx;
-  const state = editorState(ctx);
+  const state = editorStateOf(ctx);
   const { setup, handlers, arrangement, shared, selectedDisplay, labelDetails, reset, busy } =
     state;
   const editor = editorFor(ctx, state).editor;
@@ -1223,7 +1389,7 @@ function syncStatus(ctx, changed) {
     line.dataset.tone = "busy";
     line.append(
       el("span", { className: "spinner" }),
-      el("span", { text: "Applying on both computers…" }),
+      el("span", { text: `Applying on ${everyComputer(sharing)}…` }),
     );
   } else if (sync.state === "receiving") {
     line.dataset.tone = "busy";
@@ -1231,12 +1397,13 @@ function syncStatus(ctx, changed) {
       el("span", { className: "spinner" }),
       el("span", { text: `Receiving an arrangement from ${ctx.peerName}…` }),
     );
-  } else if (hasAppliedCurrentLayout(sharing)) {
+  } else if (appliedDraft(sharing)) {
     line.dataset.tone = "success";
-    line.append(badge("Applied on both computers", "success", "check"));
+    line.append(badge(`Applied on ${everyComputer(sharing)}`, "success", "check"));
   } else if (sync.state === "rejected") {
     line.dataset.tone = "danger";
-    const reason = sync.message || "The other computer could not use this arrangement.";
+    const other = groupSize(sharing) > 2 ? "A computer" : "The other computer";
+    const reason = sync.message || `${other} could not use this arrangement.`;
     line.append(
       badge("Not applied", "danger"),
       el("span", { className: "progress-line-text", text: reason, attrs: { title: reason } }),
@@ -1249,8 +1416,29 @@ function syncStatus(ctx, changed) {
         onClick: actions.applySetup,
       }),
     );
-  } else line.append(el("span", { text: changed ? STATUS_COPY.moved : STATUS_COPY.unchanged }));
+  } else {
+    const words = statusCopy(sharing);
+    line.append(el("span", { text: changed ? words.moved : words.unchanged }));
+  }
   return line;
+}
+
+// Checking the draft validates every crossing, so each sharing state is checked once, however many
+// parts of the render ask. Sharing states are replaced, never changed, so one is a draft revision.
+const draftChecks = new WeakMap();
+
+function draftCheck(sharing) {
+  let check = draftChecks.get(sharing);
+  if (!check) draftChecks.set(sharing, (check = {}));
+  return check;
+}
+
+function savableDraft(sharing) {
+  return (draftCheck(sharing).savable ??= canSaveArrangement(sharing, "draft"));
+}
+
+function appliedDraft(sharing) {
+  return (draftCheck(sharing).applied ??= hasAppliedCurrentLayout(sharing));
 }
 
 // --- menus over the editor ---------------------------------------------------
@@ -1270,7 +1458,8 @@ function renderMenus(nodes, ctx, mode) {
     displays: createDisplaysPage(() => menuActions),
     scope: null,
   };
-  const menu = mode === "edit" ? ctx.canvasMenu : null;
+  // Settings covering the canvas puts the menu away too, so its Escape and presses stop listening.
+  const menu = mode === "edit" && ctx.studio.view === "canvas" ? ctx.canvasMenu : null;
   if (!menu) {
     menus.shell.hide();
     menus.scope = null;
@@ -1286,7 +1475,7 @@ function menuToggleOf(nodes, kind) {
 }
 
 function memberTones(ctx) {
-  const members = membersFromOptions(liveOptions(ctx));
+  const members = membersFromOptions(editorStateOf(ctx).setup);
   return members
     ? Object.fromEntries(members.order.map((key) => [key, members.byKey[key].tone]))
     : {};
@@ -1294,13 +1483,15 @@ function memberTones(ctx) {
 
 function showSavedMenu(nodes, ctx, animate) {
   const { sharing, busy } = ctx;
+  const canSave = savableDraft(sharing);
   const items = newestFirst(sharing.arrangements).map((entry) => ({
-    key: rowKey(entry.name),
+    key: savedEntryKey(entry),
     name: entry.name,
     entry,
     crossings: entry.crossings,
-    loadable: !busy && canLoadArrangement(sharing, entry.name),
-    overwritable: !busy && canSaveArrangement(sharing, entry.name),
+    loadable: !busy && canLoadArrangement(sharing, entry.name, entry.members ?? null),
+    // A listed name is valid already, so any row can be overwritten exactly when the draft can be saved.
+    overwritable: !busy && canSave,
     tiles: previewOf(sharing, entry),
   }));
   const steady = menus.scope === "saved";
@@ -1318,8 +1509,9 @@ function showSavedMenu(nodes, ctx, animate) {
       menus.saved.update({
         items,
         busy,
-        savable: !busy && canSaveArrangement(sharing, "draft"),
-        canSave: canSaveArrangement(sharing, "draft"),
+        savable: !busy && canSave,
+        canSave,
+        listed: arrangementsListed(sharing),
         tones: memberTones(ctx),
         animate: animate && steady,
       }),
@@ -1339,7 +1531,7 @@ function previewOf(sharing, entry) {
 function showDisplaysMenu(nodes, ctx, display, animate) {
   const { sharing, busy } = ctx;
   const choices = displayUseChoices(sharing);
-  const members = membersFromOptions(liveOptions(ctx));
+  const members = membersFromOptions(editorStateOf(ctx).setup);
   const owner = display ? displayOwner(choices, display) : null;
   const scope = owner ?? "all";
   const rescoped = menus.scope !== scope;
@@ -1368,11 +1560,4 @@ function showDisplaysMenu(nodes, ctx, display, animate) {
         animate: animate && !rescoped,
       }),
   });
-}
-
-function rowKey(name) {
-  return `arrangement-${Array.from(name)
-    .map((char) => char.codePointAt(0).toString(36))
-    .join("-")
-    .slice(0, 80)}`;
 }

@@ -8,6 +8,8 @@ import {
   canvasInsets,
   carryTransform,
   composeWithCard,
+  createDashboardArrangement,
+  createLocalPicture,
   dashboardCaption,
   DRAWN_DISPLAYS_CAPTION,
   extentLabel,
@@ -17,6 +19,9 @@ import {
   savedDashboardArrangement,
   slotTile,
 } from "./dashboard-arrangement.mjs";
+import { installFakeDom } from "./fake-dom.test-support.mjs";
+
+installFakeDom();
 
 function threeSetup() {
   return {
@@ -489,4 +494,99 @@ test("a picture and its card are centred as one block", () => {
     fit,
     cardTop: null,
   });
+});
+
+test("a renamed computer is relabelled in place on the canvas picture", () => {
+  const stage = { width: 900, height: 600 };
+  const names = (peer) => ({ local: "Studio Mac", peer, stage });
+  const picture = createDashboardArrangement(setup(), names("Old desk"));
+  const groupOf = (key) => picture.element.querySelector(`.arrangement-group[data-group="${key}"]`);
+  const scene = picture.element.querySelector(".arrangement-scene");
+  const svg = picture.element.querySelector("svg");
+  const peerGroup = groupOf("peer");
+  picture.update(names("New desk"));
+  assert.match(svg.getAttribute("aria-label"), /New desk/);
+  assert.equal(groupOf("peer"), peerGroup, "the drawing stays; only its words change");
+  assert.equal(groupOf("peer").getAttribute("aria-label"), "New desk");
+  assert.match(groupOf("peer").querySelector(".arrangement-group-label").textContent, /New desk/);
+  assert.equal(picture.element.querySelector(".arrangement-scene"), scene);
+  assert.equal(groupOf("local").getAttribute("aria-label"), "Studio Mac");
+});
+
+test("this computer's own picture follows its new name", () => {
+  const reported = [{ name: "Built-in", width: 1512, height: 982, primary: true }];
+  const picture = createLocalPicture(reported, {
+    local: "Studio Mac",
+    stage: { width: 900, height: 600 },
+  });
+  picture.update({ local: "Desk Mac" });
+  assert.equal(
+    picture.element.querySelector("svg").getAttribute("aria-label"),
+    "Desk Mac's displays",
+  );
+  const group = picture.element.querySelector('.arrangement-group[data-group="local"]');
+  assert.equal(group.getAttribute("aria-label"), "Desk Mac");
+});
+
+// The opacities a node's running fade passes through.
+function opacities(node) {
+  return node
+    .getAnimations()[0]
+    ?.effect.getKeyframes()
+    .map((frame) => frame.opacity);
+}
+
+test("a rename after the drawing settled cross-fades the old label out and the new one in", () => {
+  const motion = { enabled: () => true, ms: () => 200, ease: () => "ease-out" };
+  const stage = { width: 900, height: 600 };
+  const names = (peer) => ({ local: "Studio Mac", peer, stage, motion });
+  const picture = createDashboardArrangement(setup(), names("Old desk"));
+  const group = picture.element.querySelector('.arrangement-group[data-group="peer"]');
+  for (const node of picture.element.querySelectorAll("*"))
+    for (const animation of node.getAnimations()) animation.finish();
+  picture.update(names("New desk"));
+  const labels = group.querySelectorAll(".arrangement-group-label");
+  assert.equal(labels.length, 2, "both labels are drawn while they cross");
+  const [incoming, outgoing] = labels;
+  assert.match(incoming.textContent, /New desk/);
+  assert.match(outgoing.textContent, /Old desk/);
+  assert.equal(outgoing.dataset.exit, "true");
+  assert.deepEqual(opacities(incoming), [0, 1]);
+  assert.deepEqual(opacities(outgoing), [1, 0]);
+  outgoing.getAnimations()[0].finish();
+  assert.equal(outgoing.isConnected, false);
+  // Renamed again halfway through its fade, the label fading in leaves from what it shows.
+  incoming.getAnimations()[0].effect.getComputedTiming = () => ({ progress: 0.5 });
+  picture.update(names("Third desk"));
+  const [latest, leaving] = group.querySelectorAll(".arrangement-group-label");
+  assert.match(latest.textContent, /Third desk/);
+  assert.equal(leaving, incoming);
+  assert.deepEqual(opacities(leaving), [0.5, 0]);
+});
+
+test("a refit during a rename cross-fade carries both labels on from what they show", () => {
+  const motion = { enabled: () => true, ms: () => 200, ease: () => "ease-out" };
+  const names = (peer) => ({
+    local: "Studio Mac",
+    peer,
+    stage: { width: 900, height: 600 },
+    motion,
+  });
+  const picture = createDashboardArrangement(setup(), names("Old desk"));
+  for (const node of picture.element.querySelectorAll("*"))
+    for (const animation of node.getAnimations()) animation.finish();
+  picture.update(names("New desk"));
+  const peerLabels = () =>
+    picture.element.querySelectorAll(
+      '.arrangement-group[data-group="peer"] .arrangement-group-label',
+    );
+  for (const label of peerLabels())
+    label.getAnimations()[0].effect.getComputedTiming = () => ({ progress: 0.5 });
+  picture.refit({ width: 800, height: 500 });
+  const [incoming, outgoing] = peerLabels();
+  assert.match(incoming?.textContent ?? "", /New desk/);
+  assert.match(outgoing?.textContent ?? "", /Old desk/, "the outgoing label survives the redraw");
+  assert.equal(outgoing.dataset.exit, "true");
+  assert.deepEqual(opacities(incoming), [0.5, 1]);
+  assert.deepEqual(opacities(outgoing), [0.5, 0]);
 });

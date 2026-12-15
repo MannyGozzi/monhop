@@ -3,6 +3,7 @@ import test from "node:test";
 
 import { activeStatus, computerStatus, isLiveStatus, isSessionStatus } from "./computer-status.mjs";
 import { initialComputers, normalizeComputers } from "./computers-model.mjs";
+import { normalizeSharingView } from "./sharing-model.mjs";
 
 const WINDOWS = "b".repeat(64);
 const MAC = "c".repeat(64);
@@ -693,4 +694,61 @@ test("a notice left on a computer that is reached again is not shown", () => {
     LOCAL_NAME,
   );
   assert.equal(sharing.key, "sharing");
+});
+
+test("a notice Rust sends survives the native view all the way to the card", () => {
+  const native = (notice) =>
+    normalizeSharingView({
+      phase: "off",
+      revision: "7",
+      localDisplays: [],
+      peerDisplays: [],
+      busy: false,
+      sharingActive: false,
+      enabled: [WINDOWS],
+      peers: [{ fingerprint: WINDOWS, phase: "connecting", message: "Reaching it.", notice }],
+    });
+  const card = (notice) => computerStatus(computer, native(notice), WINDOWS, LOCAL_NAME);
+  assert.equal(card({ kind: "adapterMissing" }).label, "Needs attention");
+  const moved = card({ kind: "moved", from: "192.168.1.24", to: "10.0.0.5", why: "otherSubnet" });
+  assert.equal(moved.label, "Needs attention");
+  assert.match(moved.detail, /from 192\.168\.1\.24 to 10\.0\.0\.5, outside the network/);
+  const silent = card({ kind: "unanswered", minutes: 2 });
+  assert.equal(silent.label, "Not answering");
+  assert.match(silent.detail, /has not answered for 2 minutes/);
+  // A damaged notice is dropped rather than drawn half-filled.
+  for (const damaged of [
+    { kind: "moved", from: "a", why: "otherSubnet" },
+    { kind: "moved", from: "a", to: "b", why: "elsewhere" },
+    { kind: "unanswered", minutes: -1 },
+    { kind: "unanswered", minutes: "3" },
+    { kind: "other" },
+  ])
+    assert.equal(card(damaged).label, "Connecting…", JSON.stringify(damaged));
+});
+
+test("a group member's card describes that member's own permission, never another's", () => {
+  const sharing = (members, localToPeer = false) =>
+    computerStatus(
+      computer,
+      view({
+        phase: "sharing",
+        peerFingerprint: WINDOWS,
+        active: WINDOWS,
+        control: { localToPeer, peerToLocal: true, members },
+      }),
+      WINDOWS,
+      LOCAL_NAME,
+    );
+  // Only Studio Mac may control: Windows's card must not say Windows can.
+  const otherOnly = sharing([
+    { fingerprint: WINDOWS, allowed: false },
+    { fingerprint: MAC, allowed: true },
+  ]);
+  assert.equal(otherOnly.detail, "Neither This Mac nor Office Windows PC can control the other");
+  const mine = sharing([
+    { fingerprint: WINDOWS, allowed: true },
+    { fingerprint: MAC, allowed: false },
+  ]);
+  assert.equal(mine.detail, "Office Windows PC's keyboard and mouse can control This Mac");
 });

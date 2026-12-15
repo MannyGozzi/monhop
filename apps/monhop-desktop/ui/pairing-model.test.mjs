@@ -4,6 +4,7 @@ import test from "node:test";
 import {
   CODE_LENGTH,
   applyPairingView,
+  canShowPairingCode,
   canStartPairing,
   canSubmitPairingCode,
   choosePairingMode,
@@ -12,19 +13,31 @@ import {
   codeTimeLeft,
   countdownProgress,
   editPairingEntry,
+  entryEditRedraws,
   failPairingEntry,
   formatCodeInput,
   formatCountdown,
   initialPairingState,
   isBusyPairing,
   isPairingAttemptLive,
+  leavePairingPlan,
   normalizePairingView,
+  onSelectedNetwork,
+  openAnswered,
+  openedPairingOn,
+  pairingPollDelay,
+  PAIRING_POLL_MS,
   pairingErrorPresentation,
   pairingProgress,
   pairingRole,
   pairingStep,
+  settlePairingCommand,
   spokenCode,
+  withPairingNetwork,
 } from "./pairing-model.mjs";
+
+// Pairing opened on the network the window selected.
+const onNetwork = (state) => openedPairingOn(withPairingNetwork(state, "en0"), "en0");
 
 const localFingerprint = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 const peerFingerprint = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
@@ -132,7 +145,7 @@ test("the caret stays after the symbol it followed while dashes move around it",
 });
 
 test("Connect needs exactly twelve symbols and a computer that can start pairing", () => {
-  let state = applyPairingView(initialPairingState(), { phase: "ready" });
+  let state = onNetwork(applyPairingView(initialPairingState(), { phase: "ready" }));
   state = choosePairingMode(state, "enter");
   state = editPairingEntry(state, "7KQ4M9XR2HT");
   assert.equal(canSubmitPairingCode(state), false);
@@ -198,7 +211,8 @@ test("a new attempt drops the user's pick, and pairing clears the typed code", (
   assert.equal(choosePairingMode(state, "enter").entry, "");
 });
 
-const view = (phase, busy = false) => applyPairingView(initialPairingState(), { phase, busy });
+const view = (phase, busy = false) =>
+  onNetwork(applyPairingView(initialPairingState(), { phase, busy }));
 
 test("busy and live phases match the backend's busy flag", () => {
   for (const phase of ["showing", "connecting", "verifying", "saving", "stopping"])
@@ -336,4 +350,94 @@ test("the progress list marks the steps behind the handshake done and its own st
     pairingProgress(null).map((step) => step.title),
     ["Connecting", "Checking the code", "Saving the pairing"],
   );
+});
+
+test("leaving while a code is still being started cancels that attempt once it answers", () => {
+  // The last phase read is still "ready", but Show is on its way and starts an attempt natively.
+  assert.equal(
+    leavePairingPlan({ pending: true, operation: "pairing_show_code", live: false }),
+    "after-start",
+  );
+  assert.equal(
+    leavePairingPlan({ pending: true, operation: "pairing_enter_code", live: false }),
+    "after-start",
+  );
+  assert.equal(leavePairingPlan({ pending: false, operation: null, live: true }), "cancel");
+  assert.equal(leavePairingPlan({ pending: true, operation: "pairing_open", live: false }), "none");
+  assert.equal(leavePairingPlan({ pending: false, operation: null, live: false }), "none");
+});
+
+test("a failed status read keeps a live attempt polled, backing off to a bound", () => {
+  assert.equal(pairingPollDelay(0), PAIRING_POLL_MS);
+  assert.equal(pairingPollDelay(1), PAIRING_POLL_MS * 2);
+  const delays = Array.from({ length: 40 }, (_, failures) => pairingPollDelay(failures));
+  assert.ok(delays.every((delay, index) => index === 0 || delay >= delays[index - 1]));
+  assert.ok(Math.max(...delays) <= 8000);
+});
+
+const typed = (state, value) => [state, editPairingEntry(state, value)];
+
+test("typing a code redraws only when its error clears or Connect turns on or off", () => {
+  const ready = choosePairingMode(
+    onNetwork(applyPairingView(initialPairingState(), { phase: "ready" })),
+    "enter",
+  );
+  assert.equal(entryEditRedraws(...typed(ready, "7KQ4")), false);
+  const partial = editPairingEntry(ready, "7KQ4M9XR2HT");
+  assert.equal(entryEditRedraws(...typed(partial, "7KQ4M9XR2HTW")), true);
+  const failed = failPairingEntry(editPairingEntry(ready, "7KQ4"), "That code did not work.");
+  assert.equal(entryEditRedraws(...typed(failed, "7KQ4M")), true);
+});
+
+test("Show and Enter wait for pairing opened on the network the window selected", () => {
+  const ready = onNetwork(applyPairingView(initialPairingState(), { phase: "ready" }));
+  assert.equal(onSelectedNetwork(ready), true);
+  // The selection went away or moved: the ready view no longer starts anything.
+  for (const selected of [null, "", "en1"]) {
+    const moved = withPairingNetwork(ready, selected);
+    assert.equal(canStartPairing(moved), false);
+    assert.equal(canShowPairingCode(moved), false);
+    assert.equal(canSubmitPairingCode(editPairingEntry(moved, CODE)), false);
+  }
+  // An open on the new network that was refused leaves pairing opened nowhere.
+  const refused = openedPairingOn(withPairingNetwork(ready, "en1"), null);
+  assert.equal(canStartPairing(refused), false);
+  assert.equal(canStartPairing(openedPairingOn(refused, "en1")), true);
+  const showing = onNetwork(applyPairingView(initialPairingState(), { phase: "showing" }));
+  assert.equal(canShowPairingCode(showing), true);
+  assert.equal(canShowPairingCode(withPairingNetwork(showing, "en1")), false);
+});
+
+test("a settled command cancels the start the user left and keeps reading whatever still runs", () => {
+  const showing = onNetwork(applyPairingView(initialPairingState(), { phase: "showing" }));
+  const ready = onNetwork(applyPairingView(initialPairingState(), { phase: "ready" }));
+  // Left while Show was on its way, even if the user came back before it answered.
+  assert.deepEqual(settlePairingCommand({ generation: 4, cancelOwedBy: 4, state: showing }), {
+    cancel: true,
+    poll: false,
+  });
+  // New code or Cancel was refused with a code still showing: it is read again, not stranded.
+  assert.deepEqual(settlePairingCommand({ generation: 5, cancelOwedBy: null, state: showing }), {
+    cancel: false,
+    poll: true,
+  });
+  assert.deepEqual(settlePairingCommand({ generation: 5, cancelOwedBy: 4, state: ready }), {
+    cancel: false,
+    poll: false,
+  });
+});
+
+test("only an open that reached the identity counts as opened", () => {
+  for (const phase of ["ready", "identity-missing"])
+    assert.equal(openAnswered(applyPairingView(initialPairingState(), { phase })), true);
+  assert.equal(openAnswered(applyPairingView(initialPairingState(), { phase: "error" })), false);
+  assert.equal(openAnswered(initialPairingState()), false);
+});
+
+test("Cancel pressed while New code is on its way waits for that start, like leaving", () => {
+  assert.equal(
+    leavePairingPlan({ pending: true, operation: "pairing_show_code", live: true }),
+    "after-start",
+  );
+  assert.equal(leavePairingPlan({ pending: false, operation: null, live: true }), "cancel");
 });

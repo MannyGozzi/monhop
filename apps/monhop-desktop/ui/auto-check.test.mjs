@@ -56,34 +56,49 @@ test("partial snapshot reports keep their data but require an explicit refresh",
 });
 
 test("Pair opens once for an explicitly entered eligible selection context", () => {
-  let attempted = new Set();
+  let opened = null;
   const first = {
     nativeAvailable: true,
     eligible: true,
     contextKey: "en0:10.0.0.2",
-    attemptedKeys: attempted,
+    openedKey: opened,
   };
   assert.equal(canOpenPairingOnEntry(first), true);
-  attempted = recordPairingOpenContext(attempted, first.contextKey);
-  assert.equal(canOpenPairingOnEntry({ ...first, attemptedKeys: attempted }), false);
+  opened = recordPairingOpenContext(opened, first.contextKey);
+  assert.equal(canOpenPairingOnEntry({ ...first, openedKey: opened }), false);
   assert.equal(
-    canOpenPairingOnEntry({ ...first, contextKey: "en0:10.0.1.2", attemptedKeys: attempted }),
+    canOpenPairingOnEntry({ ...first, contextKey: "en0:10.0.1.2", openedKey: opened }),
     true,
   );
   assert.equal(
     canOpenPairingOnEntry({
       ...first,
       contextKey: "en0:10.0.1.2",
-      attemptedKeys: attempted,
+      openedKey: opened,
       busy: true,
     }),
     false,
   );
-  attempted = recordPairingOpenContext(attempted, "en0:10.0.1.2");
+  opened = recordPairingOpenContext(opened, "en0:10.0.1.2");
   assert.equal(
-    canOpenPairingOnEntry({ ...first, contextKey: "en0:10.0.1.2", attemptedKeys: attempted }),
+    canOpenPairingOnEntry({ ...first, contextKey: "en0:10.0.1.2", openedKey: opened }),
     false,
   );
+  // An empty context never replaces the one pairing is open on.
+  assert.equal(recordPairingOpenContext(opened, ""), opened);
+});
+
+const askToOpen = (contextKey, openedKey) =>
+  canOpenPairingOnEntry({ nativeAvailable: true, eligible: true, contextKey, openedKey });
+
+test("going back to an earlier network opens pairing on it again", () => {
+  let opened = null;
+  const steps = [];
+  for (const network of ["A", "B", "A"]) {
+    steps.push(askToOpen(network, opened));
+    opened = recordPairingOpenContext(opened, network);
+  }
+  assert.deepEqual(steps, [true, true, true]);
 });
 
 test("pairing reopens on a new network when any selected context field changes", () => {

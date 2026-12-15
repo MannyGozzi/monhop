@@ -8,6 +8,7 @@ import {
   installHint,
   normalizeUpdatesView,
   updatesStatusText,
+  withSharingActive,
 } from "./updates-model.mjs";
 
 const base = {
@@ -163,4 +164,19 @@ test("a refused check explains why no request started", () => {
     updatesStatusText({ ...base, message: "Pause sharing first." }),
     "Pause sharing first.",
   );
+});
+
+test("the update buttons follow the newest sharing view, not the one the updates view sampled", () => {
+  const sampledWhileSharing = normalizeUpdatesView({ phase: "ready", sharingActive: true });
+  const stopped = withSharingActive(sampledWhileSharing, false);
+  assert.equal(canInstall(stopped), true);
+  assert.equal(installHint(stopped), "");
+  const sampledIdle = normalizeUpdatesView({ phase: "upToDate", sharingActive: false });
+  const started = withSharingActive(sampledIdle, true);
+  assert.equal(canCheck(started), false);
+  assert.match(checkHint(started), /Pause sharing/);
+  // No sharing view read yet: the updates view's own answer stands.
+  assert.equal(withSharingActive(sampledWhileSharing, undefined), sampledWhileSharing);
+  // A sharing view read before this updates view is older news.
+  assert.equal(withSharingActive(sampledWhileSharing, false, false), sampledWhileSharing);
 });

@@ -17,11 +17,13 @@ import {
   keepForgetArmed,
   keepForgetListed,
   layoutChips,
+  layoutGroupNote,
   layoutRowKey,
   layoutRows,
   loadGate,
   newestFirst,
   pressForget,
+  renameEditAfter,
   resolveEnabledList,
   shareSwitchLabel,
   toggleComputerEnabled,
@@ -50,7 +52,14 @@ test("every row of one computer gets its own focus key, whatever the names are",
     layoutRowKey(WINDOWS, name),
   );
   assert.equal(new Set(keys).size, keys.length);
-  for (const key of keys) assert.ok(key.length < 80, key);
+  // Names whose short hashes once matched, for one set of computers.
+  const pair = ["a".repeat(64), "b".repeat(64)];
+  for (const [first, second] of [
+    ["liquid", "costarring"],
+    ["Desk 1p2cbgd", "Desk 5p0uyx"],
+  ])
+    assert.notEqual(layoutRowKey(WINDOWS, first, pair), layoutRowKey(WINDOWS, second, pair));
+  assert.notEqual(layoutRowKey(WINDOWS, "Desk", pair), layoutRowKey(WINDOWS, "Desk"));
   // The same name under another computer is a different row.
   assert.notEqual(layoutRowKey(WINDOWS, "Desk"), layoutRowKey(MAC, "Desk"));
   // The key is stable, so focus survives a re-render.
@@ -407,4 +416,114 @@ test("only a connection on its way somewhere spins, and the switch names its com
   for (const key of ["standby", "connected", "editing", "sharing", "paused", "attention", "error"])
     assert.ok(!isInFlight(key), key);
   assert.equal(shareSwitchLabel("Noctua Windows PC"), "Share with Noctua Windows PC");
+});
+
+const PAIR = ["a".repeat(64), "b".repeat(64)];
+const GROUP = ["a".repeat(64), "b".repeat(64), "c".repeat(64)];
+
+test("a name saved for two sets of computers is two rows, armed and forgotten one at a time", () => {
+  const entries = [entry("Desk", { members: PAIR }), entry("Desk", { members: GROUP })];
+  const first = pressForget(null, WINDOWS, "Desk", GROUP);
+  assert.equal(first.forget, false);
+  const built = layoutRows({
+    fingerprint: WINDOWS,
+    entries,
+    armed: first.armed,
+    linked: false,
+    canArrange: true,
+    busy: false,
+    pending: false,
+  });
+  assert.deepEqual(
+    built.map((item) => [item.entry.members.length, item.armed]),
+    [
+      [3, true],
+      [2, false],
+    ],
+  );
+  assert.equal(new Set(built.map((item) => item.key)).size, 2);
+  // The second press confirms only the row the first one armed.
+  assert.equal(pressForget(first.armed, WINDOWS, "Desk", PAIR).forget, false);
+  assert.equal(pressForget(first.armed, WINDOWS, "Desk", GROUP).forget, true);
+  // A list read again keeps the confirm only while that exact entry is still listed.
+  assert.deepEqual(keepForgetListed(first.armed, WINDOWS, entries), first.armed);
+  assert.equal(keepForgetListed(first.armed, WINDOWS, [entries[0]]), null);
+});
+
+test("in a group each switch is that computer's own permission, and only the group's last one is locked", () => {
+  // This Mac and Windows are off; Studio Mac alone may control the others.
+  const control = {
+    localToPeer: false,
+    peerToLocal: true,
+    members: [
+      { fingerprint: WINDOWS, allowed: false },
+      { fingerprint: MAC, allowed: true },
+    ],
+  };
+  const windows = controlSwitchRows(control, "This Mac", "Office Windows PC", false, WINDOWS);
+  assert.deepEqual(
+    windows.map((row) => [row.label, row.checked, row.disabled]),
+    [
+      ["This Mac can control the other computers", false, false],
+      ["Office Windows PC can control the other computers", false, false],
+    ],
+  );
+  // Studio Mac's own switch is the last permission left in the group.
+  assert.equal(controlSwitchRows(control, "This Mac", "Studio Mac", false, MAC)[1].disabled, true);
+  // This Mac's switch stays free while any other member may still control.
+  const localOnly = {
+    localToPeer: true,
+    peerToLocal: true,
+    members: [
+      { fingerprint: WINDOWS, allowed: false },
+      { fingerprint: MAC, allowed: true },
+    ],
+  };
+  const rows = controlSwitchRows(localOnly, "This Mac", "Office Windows PC", false, WINDOWS);
+  assert.equal(rows[0].disabled, false);
+  // Windows is off, so turning This Mac off too still leaves Studio Mac: Rust allows it.
+  assert.equal(rows[1].disabled, false);
+});
+
+test("a rename's reply closes only the edit it came from", () => {
+  const editingMac = { renaming: MAC, draft: "Studio" };
+  assert.deepEqual(renameEditAfter(editingMac, WINDOWS), editingMac);
+  assert.deepEqual(renameEditAfter({ renaming: WINDOWS, draft: "Desk" }, WINDOWS), {
+    renaming: null,
+    draft: null,
+  });
+});
+
+test("a row saved with more computers names them, so two of one name read apart", () => {
+  const [mac, pc, laptop, nas] = ["a", "b", "c", "d"].map((c) => c.repeat(64));
+  const computers = {
+    items: [
+      { fingerprint: pc, name: "PC" },
+      { fingerprint: laptop, name: "Laptop" },
+    ],
+  };
+  const note = (members) => layoutGroupNote({ name: "Desk", members }, pc, computers);
+  assert.equal(note([mac, pc]), "");
+  assert.equal(note(null), "");
+  assert.equal(note([mac, pc, laptop]), "Also with Laptop");
+  assert.equal(note([mac, pc, laptop, nas]), "Also with Laptop and another computer");
+  const twins = { items: [...computers.items, { fingerprint: nas, name: "Laptop" }] };
+  assert.equal(
+    layoutGroupNote({ name: "Desk", members: [mac, pc, laptop] }, pc, twins),
+    "Also with Laptop (CCCC)",
+  );
+});
+
+const desk = (members) => ({ name: "Desk", crossings: 2, fits: true, layout: {}, members });
+
+test("a connected group links every member, and loads only what was made for that group", () => {
+  const [mac, pc, laptop] = ["a", "b", "c"].map((c) => c.repeat(64));
+  const group = [mac, pc, laptop];
+  assert.equal(isLinkedWith(laptop, { connected: true, members: group }), true);
+  assert.equal(isLinkedWith(laptop, { connected: false, members: group }), false);
+  const gate = (members) =>
+    loadGate({ linked: true, canArrange: true, entry: desk(members), group });
+  assert.equal(gate([mac, pc, laptop]).enabled, true);
+  assert.equal(gate([mac, pc]).enabled, false);
+  assert.equal(gate(null).enabled, true);
 });

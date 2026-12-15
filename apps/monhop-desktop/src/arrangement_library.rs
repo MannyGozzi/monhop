@@ -95,6 +95,7 @@ pub enum LibraryError {
     InvalidName,
     Full,
     Unknown,
+    Exists,
 }
 
 impl LibraryError {
@@ -105,6 +106,9 @@ impl LibraryError {
                 "Delete an arrangement first. This computer keeps at most 32 for the same computers."
             }
             Self::Unknown => "That arrangement is no longer saved.",
+            Self::Exists => {
+                "An arrangement with that name already exists. Choose Replace to overwrite it."
+            }
         }
     }
 }
@@ -198,6 +202,21 @@ impl ArrangementLibrary {
             }
         }
         Ok(())
+    }
+
+    /// The user's Save: an existing name for the same computers is replaced only when the user
+    /// chose Replace, so a list that was stale or missing can never overwrite one unseen.
+    pub fn save_named(
+        &mut self,
+        name: &str,
+        record: GroupRecord,
+        replace: bool,
+    ) -> Result<(), LibraryError> {
+        let normalized = normalize_name(name).ok_or(LibraryError::InvalidName)?;
+        if !replace && self.position(&normalized, &record.member_keys()).is_some() {
+            return Err(LibraryError::Exists);
+        }
+        self.upsert(&normalized, record)
     }
 
     /// Saving under an existing name replaces that arrangement in place; names are per set of
@@ -636,6 +655,27 @@ mod tests {
         loaded.remove_for(&peer_key('B'), "Desk", None).unwrap();
         assert_eq!(loaded.arrangements.len(), 1);
         let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn a_save_replaces_an_existing_name_only_when_asked_to() {
+        let mut library = ArrangementLibrary::default();
+        library
+            .save_named("Desk", group(&preferences()), false)
+            .unwrap();
+        let replaced = group(&one_way(&preferences()));
+        assert_eq!(
+            library.save_named(" Desk ", replaced.clone(), false),
+            Err(LibraryError::Exists)
+        );
+        assert_ne!(library.arrangements[0].record, replaced);
+        // The same name for another set of computers is free.
+        library
+            .save_named("Desk", group(&preferences_for_peer('C')), false)
+            .unwrap();
+        library.save_named("Desk", replaced.clone(), true).unwrap();
+        assert_eq!(library.arrangements.len(), 2);
+        assert_eq!(library.arrangements[0].record, replaced);
     }
 
     #[test]

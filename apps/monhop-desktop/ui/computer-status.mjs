@@ -1,3 +1,4 @@
+import { memberPeerToLocal } from "./computer-card-model.mjs";
 import { displayName, findComputer } from "./computers-model.mjs";
 
 // The one place a connection becomes words. The header pill, Home, the Computers list and the
@@ -97,7 +98,11 @@ function peerStatus(peer, sharingView, name, localName) {
             "Reconnecting…",
             "Waiting for the network. Input stays on this computer.",
           )
-        : status("sharing", "Sharing", controlDetail(sharingView?.control, localName, name));
+        : status(
+            "sharing",
+            "Sharing",
+            controlDetail(sharingView?.control, localName, name, peer.fingerprint),
+          );
     case "connected":
       return sharingView?.editing
         ? status("editing", "Arranging displays", "Sharing resumes after you apply.")
@@ -169,7 +174,11 @@ function legacyStatus(fingerprint, name, phase, message, sharingView, active, lo
             "Reconnecting…",
             "Waiting for the network. Input stays on this computer.",
           )
-        : status("sharing", "Sharing", controlDetail(sharingView?.control, localName, name));
+        : status(
+            "sharing",
+            "Sharing",
+            controlDetail(sharingView?.control, localName, name, fingerprint),
+          );
     case "connected":
       return sharingView?.editing
         ? status("editing", "Arranging displays", "Sharing resumes after you apply.")
@@ -277,15 +286,16 @@ export function isSessionStatus(value) {
 
 const BOTH_DIRECTIONS = "Either computer's keyboard and mouse can control the other";
 
-// Either direction can be on: both, or just one. No active record reads as both, matching the
-// default a fresh setup turns on.
-function controlDetail(control, localName, peerName) {
+// This computer and `fingerprint`'s own permissions, the same ones its switches show. No active
+// record reads as both, the default a fresh setup turns on. In a group another member may hold the
+// only permission, so neither of these two can be on.
+function controlDetail(control, localName, peerName, fingerprint) {
   const localToPeer = control?.localToPeer ?? true;
-  const peerToLocal = control?.peerToLocal ?? true;
+  const peerToLocal = memberPeerToLocal(control, fingerprint);
   if (localToPeer && peerToLocal) return BOTH_DIRECTIONS;
   if (localToPeer) return `${localName}'s keyboard and mouse can control ${peerName}`;
   if (peerToLocal) return `${peerName}'s keyboard and mouse can control ${localName}`;
-  return BOTH_DIRECTIONS;
+  return `Neither ${localName} nor ${peerName} can control the other`;
 }
 
 function status(key, label, detail) {

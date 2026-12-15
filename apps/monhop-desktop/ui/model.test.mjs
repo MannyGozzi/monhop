@@ -7,6 +7,7 @@ import {
   autoSelectInterface,
   networkReady,
   canSelectInterface,
+  dismissMessages,
   errorMessages,
   hasRelevantWifiInterface,
   initialState,
@@ -467,4 +468,20 @@ test("Windows lists its no-permission row in place of the macOS permissions", ()
     readinessItems(applySnapshot(initialState(true), { ...macSnapshot, platform: "unsupported" })),
     [],
   );
+});
+
+test("Dismiss clears the failure it shows, so nothing points at an alert that is gone", () => {
+  const failed = { ...initialState(true), actionFailed: true, messages: ["Setup check failed."] };
+  assert.match(setupVerdict(failed).detail, /alert at the top/);
+  const dismissed = dismissMessages(failed);
+  assert.deepEqual(errorMessages(dismissed), []);
+  assert.doesNotMatch(setupVerdict(dismissed).detail, /alert/);
+  // A check's own errors outlive Dismiss: they stay listed until a check passes.
+  const partial = applySnapshot(initialState(true), {
+    platform: "windows",
+    errors: ["Could not list displays"],
+  });
+  assert.deepEqual(errorMessages(dismissMessages({ ...partial, messages: ["x"] })), [
+    "Could not list displays",
+  ]);
 });

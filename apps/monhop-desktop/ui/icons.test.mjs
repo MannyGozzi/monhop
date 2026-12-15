@@ -13,7 +13,9 @@ async function appSources() {
   const dir = new URL("./", import.meta.url);
   const names = (await readdir(dir)).filter(
     (file) =>
-      /\.(mjs|js|html)$/.test(file) && !file.endsWith(".test.mjs") && file !== "harness.html",
+      /\.(mjs|js|html)$/.test(file) &&
+      !/\.test(-support)?\.mjs$/.test(file) &&
+      file !== "harness.html",
   );
   return Promise.all(names.map(async (file) => [file, await readFile(new URL(file, dir), "utf8")]));
 }

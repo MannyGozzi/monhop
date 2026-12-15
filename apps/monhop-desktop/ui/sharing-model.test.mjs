@@ -15,6 +15,19 @@ import {
   canSaveArrangement,
   displayNoticeCopy,
   failPending,
+  failSharingPoll,
+  forgetThrough,
+  failSavedList,
+  initialSavedList,
+  savedListEdit,
+  savedListRead,
+  savedListStale,
+  settleSavedList,
+  arrangementByName,
+  arrangementsListed,
+  arrangementsFor,
+  isArrangement,
+  isCurrentRead,
   groupFromView,
   hasAppliedCurrentLayout,
   hasAppliedLayout,
@@ -43,6 +56,7 @@ import {
   shouldPollSharing,
   setArrangement,
   setArrangements,
+  staleArrangements,
   storedLayoutTiles,
   settlePending,
   validateLayout,
@@ -397,7 +411,9 @@ test("an unrecognized reply marks the connection unknown and reports it plainly"
   state = applySharingView(state, { garbage: true });
   assert.equal(state.view.phase, "unknown");
   assert.equal(shouldPollSharing(state), true);
-  assert.match(state.message, /not recognized/i);
+  assert.match(state.pollMessage, /not recognized/i);
+  // The next real reply clears what the unreadable one reported.
+  assert.equal(applySharingView(state, connectedView).pollMessage, "");
 });
 
 test("polling the same applied layout keeps the local draft", () => {
@@ -930,7 +946,14 @@ test("a monitor cabled to both computers is arranged once and either computer ca
   // This computer keeps its own copy by default; the peer's copy leaves the picture.
   assert.deepEqual(hiddenDisplayIds(state), ["88"]);
   assert.deepEqual(sharedMonitorChoices(state), [
-    { monitor: sharedKey, name: "Desk Monitor", side: "local", canSwap: true },
+    {
+      monitor: sharedKey,
+      name: "Desk Monitor",
+      side: "local",
+      canSwap: true,
+      cabled: ["local", "peer"],
+      available: ["local", "peer"],
+    },
   ]);
   assert.equal(arrangementForSharing(state).connected, true);
   const native = layoutForSave(state);
@@ -940,7 +963,14 @@ test("a monitor cabled to both computers is arranged once and either computer ca
   const marked = setMonitorSide(state, sharedKey, "peer");
   assert.deepEqual(hiddenDisplayIds(marked), ["77"]);
   assert.deepEqual(sharedMonitorChoices(marked), [
-    { monitor: sharedKey, name: "Desk Monitor", side: "peer", canSwap: true },
+    {
+      monitor: sharedKey,
+      name: "Desk Monitor",
+      side: "peer",
+      canSwap: true,
+      cabled: ["local", "peer"],
+      available: ["local", "peer"],
+    },
   ]);
   assert.equal(arrangementForSharing(marked).connected, true);
   assert.equal(setMonitorSide(marked, sharedKey, "peer"), marked);
@@ -988,7 +1018,14 @@ test("a stored layout showing both inputs of one monitor offers the choice of wh
   });
   assert.deepEqual(hiddenDisplayIds(stored), []);
   assert.deepEqual(sharedMonitorChoices(stored), [
-    { monitor: "10ac-d0e5-30305455", name: "Desk Monitor", side: null, canSwap: true },
+    {
+      monitor: "10ac-d0e5-30305455",
+      name: "Desk Monitor",
+      side: null,
+      canSwap: true,
+      cabled: ["local", "peer"],
+      available: ["local", "peer"],
+    },
   ]);
   const onMac = setMonitorSide(stored, "10ac-d0e5-30305455", "local");
   assert.deepEqual(hiddenDisplayIds(onMac), ["88"]);
@@ -1007,7 +1044,14 @@ test("a computer with only the shared monitor cannot give it away", () => {
   );
   assert.deepEqual(hiddenDisplayIds(state), ["77"]);
   assert.deepEqual(sharedMonitorChoices(state), [
-    { monitor: sharedKey, name: "Desk Monitor", side: "peer", canSwap: false },
+    {
+      monitor: sharedKey,
+      name: "Desk Monitor",
+      side: "peer",
+      canSwap: false,
+      cabled: ["local", "peer"],
+      available: ["peer"],
+    },
   ]);
   const refused = setMonitorSide(state, sharedKey, "local");
   assert.deepEqual(hiddenDisplayIds(refused), ["77"]);
@@ -1038,7 +1082,14 @@ test("any display can be marked not in use, and the last one a computer has stay
   assert.equal(arrangementForSharing(both).connected, true);
   // With both copies showing no computer is chosen, and choosing one takes the other copy out.
   assert.deepEqual(sharedMonitorChoices(both), [
-    { monitor: sharedKey, name: "Desk Monitor", side: null, canSwap: true },
+    {
+      monitor: sharedKey,
+      name: "Desk Monitor",
+      side: null,
+      canSwap: true,
+      cabled: ["local", "peer"],
+      available: ["local", "peer"],
+    },
   ]);
   assert.deepEqual(layoutForSave(both).arrangement.hidden, []);
   assert.deepEqual(hiddenDisplayIds(setMonitorSide(both, sharedKey, "peer")), ["77"]);
@@ -1326,4 +1377,305 @@ test("control names which members may control each other in a group of more than
     control: { localToPeer: true, peerToLocal: true, members: "nope" },
   });
   assert.equal(malformed.control.members, undefined);
+});
+
+const pairSet = ["a".repeat(64), "b".repeat(64)];
+const groupSet = ["a".repeat(64), "b".repeat(64), "c".repeat(64)];
+
+test("one computer's history keeps a name saved for two different sets of computers", () => {
+  const native = layoutForSave(place(initializeArrangement(connected()), [1512, 300]));
+  const listed = normalizeArrangements([
+    { name: "Desk", crossings: 1, layout: native, members: pairSet.map((m) => m.toUpperCase()) },
+    { name: "Desk", crossings: 2, layout: null, members: groupSet.toReversed() },
+    { name: "Desk", crossings: 3, layout: null, members: groupSet },
+    { name: "Couch", crossings: 1, layout: null, members: [pairSet[0]] },
+    { name: "Loft", crossings: 1, layout: null, members: [pairSet[0], pairSet[0]] },
+  ]);
+  assert.deepEqual(
+    listed.map((entry) => [entry.name, entry.crossings, entry.members]),
+    [
+      ["Desk", 1, pairSet],
+      ["Desk", 2, groupSet],
+    ],
+  );
+  assert.equal(isArrangement(listed[1], "Desk", groupSet), true);
+  assert.equal(isArrangement(listed[1], "Desk", pairSet), false);
+  assert.equal(isArrangement(listed[0], "Desk", null), false);
+  assert.deepEqual(
+    arrangementsFor(listed, groupSet).map((entry) => entry.crossings),
+    [2],
+  );
+  // A reply from before entries named their computers is one set, keyed by name alone.
+  const legacy = normalizeArrangements([{ name: "Desk", crossings: 1, layout: null }]);
+  assert.equal(legacy[0].members, null);
+  assert.equal(isArrangement(legacy[0], "Desk"), true);
+});
+
+const namedEntries = (members, count) =>
+  Array.from({ length: count }, (_, index) => ({ name: `Layout ${index}`, crossings: 1, members }));
+
+test("a history over 32 entries keeps every set that stays within its own bound", () => {
+  const listed = normalizeArrangements([
+    ...namedEntries(pairSet, 20),
+    ...namedEntries(groupSet, 33),
+  ]);
+  assert.equal(listed.filter((entry) => entry.members.length === 2).length, 20);
+  assert.equal(listed.filter((entry) => entry.members.length === 3).length, 32);
+});
+
+test("a failed status read reports only while nothing newer started, and the next reply clears it", () => {
+  const asked = connected();
+  const failed = failSharingPoll(asked, asked.generation, "Could not read the connection status.");
+  assert.equal(failed.pollMessage, "Could not read the connection status.");
+  // A command started after the read was asked: its own outcome stands.
+  const commanded = failPending(beginPending(asked, "active"), asked.generation + 1, "No route.");
+  assert.equal(failSharingPoll(commanded, asked.generation, "late").pollMessage, "");
+  assert.equal(
+    failSharingPoll(beginPending(asked, "edit"), asked.generation, "late").pollMessage,
+    "",
+  );
+  // A recovered read clears the poll's message and keeps what only the UI reported.
+  const recovered = applySharingView({ ...failed, message: "No route." }, connectedView);
+  assert.equal(recovered.pollMessage, "");
+  assert.equal(recovered.message, "No route.");
+});
+
+test("a saved-arrangement read that answers after a save never puts the older list back", () => {
+  let list = initialSavedList();
+  const read = savedListRead(list, "42", 0);
+  assert.notEqual(read.request, null);
+  list = read.list;
+  // Asked again for the same revision: nothing new is read.
+  assert.equal(savedListRead(list, "42", 0).request, null);
+  const save = savedListEdit(list);
+  list = save.list;
+  assert.equal(settleSavedList(list, read.request).current, false);
+  assert.equal(failSavedList(list, read.request, 0).current, false);
+  const saved = settleSavedList(list, save.request);
+  assert.equal(saved.current, true);
+  // Forgotten from a computer card: whatever the editor was reading is dropped and read anew.
+  const stale = savedListStale(saved.list);
+  assert.equal(settleSavedList(stale, save.request).current, false);
+  assert.notEqual(savedListRead(stale, "42", 0).request, null);
+});
+
+test("a failed saved-arrangement read is read again after its backoff, never left empty", () => {
+  let list = savedListRead(initialSavedList(), "42", 1000).list;
+  const failed = failSavedList(list, list.request, 1000);
+  assert.equal(failed.current, true);
+  list = failed.list;
+  // Due again for the same revision once the backoff passes, and backing off further each time.
+  assert.equal(savedListRead(list, "42", 1000).request !== null, true);
+  list = failSavedList(savedListRead(list, "42", 1000).list, list.request + 1, 1000).list;
+  assert.equal(savedListRead(list, "42", 2999).request, null);
+  assert.notEqual(savedListRead(list, "42", 3000).request, null);
+  // A failed edit makes the list due at once.
+  const edit = savedListEdit(list);
+  const failedEdit = failSavedList(edit.list, edit.request, 0, { edit: true }).list;
+  assert.notEqual(savedListRead(failedEdit, "42", 0).request, null);
+});
+
+test("leaving a link drops the read on its way and its backoff", () => {
+  let list = savedListRead(initialSavedList(), "42", 0).list;
+  const lost = list.request;
+  list = savedListRead(list, null, 0).list;
+  assert.equal(failSavedList(list, lost, 0).current, false);
+  assert.equal(settleSavedList(list, lost).current, false);
+  // Two failures back off; another revision reads at once all the same.
+  list = savedListRead(list, "43", 0).list;
+  list = failSavedList(list, list.request, 0).list;
+  list = savedListRead(list, "43", 0).list;
+  list = failSavedList(list, list.request, 0).list;
+  assert.equal(savedListRead(list, "43", 1).request, null);
+  assert.notEqual(savedListRead(list, "44", 1).request, null);
+});
+
+test("no read starts while a save is out, so the save's answer lands", () => {
+  let list = savedListRead(initialSavedList(), "42", 0).list;
+  list = failSavedList(list, list.request, 0).list;
+  list = failSavedList(savedListRead(list, "42", 0).list, list.request + 1, 0).list;
+  const save = savedListEdit(list);
+  list = save.list;
+  assert.equal(savedListRead(list, "42", 60_000).request, null);
+  const settled = settleSavedList(list, save.request);
+  assert.equal(settled.current, true);
+  assert.equal(savedListRead(settled.list, "42", 60_000).request, null);
+  // A stale mark during the save still ends the save's hold, then reads.
+  const again = savedListEdit(settled.list);
+  const stale = savedListStale(again.list);
+  const ended = settleSavedList(stale, again.request);
+  assert.equal(ended.current, false);
+  assert.notEqual(savedListRead(ended.list, "42", 0).request, null);
+});
+
+test("choosing who shows a shared monitor never brings back a display the user took out", () => {
+  // The PC lists its copy of the Dell first, both copies show, and the PC's own display is out of use.
+  const dellFirst = {
+    localDisplays: twinView.localDisplays,
+    peerDisplays: [windowsTwin, connectedView.peerDisplays[0]],
+  };
+  const both = setDisplayInUse(initializeArrangement(connected(dellFirst)), "88", true);
+  const peerMainOut = setDisplayInUse(both, peerId, false);
+  assert.deepEqual(hiddenDisplayIds(peerMainOut), [peerId]);
+  // Showing the Dell on the Mac would leave the PC nothing, so nothing changes.
+  const refused = setMonitorSide(peerMainOut, sharedKey, "local");
+  assert.deepEqual(hiddenDisplayIds(refused), [peerId]);
+  assert.match(refused.message, /^Desk Monitor is the only display the other computer has left/);
+  assert.deepEqual(sharedMonitorChoices(peerMainOut)[0].available, ["peer"]);
+  // The same once the PC was chosen: its display stays out and the Mac stays unavailable.
+  const onPeer = setMonitorSide(peerMainOut, sharedKey, "peer");
+  assert.deepEqual(hiddenDisplayIds(onPeer).toSorted(), ["77", peerId].toSorted());
+  const refusedAgain = setMonitorSide(onPeer, sharedKey, "local");
+  assert.deepEqual(hiddenDisplayIds(refusedAgain).toSorted(), ["77", peerId].toSorted());
+  assert.match(refusedAgain.message, /only display/);
+  assert.deepEqual(sharedMonitorChoices(onPeer), [
+    {
+      monitor: sharedKey,
+      name: "Desk Monitor",
+      side: "peer",
+      canSwap: false,
+      cabled: ["local", "peer"],
+      available: ["peer"],
+    },
+  ]);
+});
+
+test("a choice the computers can take moves exactly the shared copies and nothing else", () => {
+  const side = { ...connectedView.peerDisplays[0], id: "99", name: "Side", primary: false };
+  const three = {
+    localDisplays: twinView.localDisplays,
+    peerDisplays: [windowsTwin, connectedView.peerDisplays[0], { ...side, origin: [-1920, 0] }],
+  };
+  const both = setDisplayInUse(initializeArrangement(connected(three)), "88", true);
+  const out = setDisplayInUse(both, peerId, false);
+  assert.deepEqual(hiddenDisplayIds(setMonitorSide(out, sharedKey, "local")).toSorted(), [
+    peerId,
+    "88",
+  ]);
+  assert.deepEqual(hiddenDisplayIds(setMonitorSide(out, sharedKey, "peer")).toSorted(), [
+    peerId,
+    "77",
+  ]);
+});
+
+test("a stored layout linking both copies of one monitor keeps both and leaves the choice open", () => {
+  const both = setDisplayInUse(initializeArrangement(connected(twinView)), "88", true);
+  // The PC sits under the Mac, so the Mac's Dell copy links to both of the PC's displays.
+  const below = setArrangement(both, groupedPlacement(groupsOf(both), [0, 1440]));
+  const saved = layoutForSave(below);
+  const linked = new Set(saved.links.flatMap((link) => [link.fromDisplay, link.toDisplay]));
+  assert.ok(linked.has("77") && linked.has("88"));
+  // Saved before displays could be marked not in use: no hidden list.
+  const { positions } = saved.arrangement;
+  const stored = applySharingView(connected(twinView), {
+    ...connectedView,
+    ...twinView,
+    sync: { state: "applied", message: "" },
+    synchronizedLayout: { ...saved, arrangement: { positions } },
+  });
+  assert.deepEqual(hiddenDisplayIds(stored), []);
+  assert.equal(stored.layout.crossings.length, 2);
+  assert.equal(sharedMonitorChoices(stored)[0].side, null);
+});
+
+test("in a group, a monitor cabled to two computers never offers the third", () => {
+  const members = threeMembers();
+  members[0] = { ...members[0], displays: twinView.localDisplays };
+  members[1] = { ...members[1], displays: twinView.peerDisplays };
+  const state = initializeArrangement(connected({ members }));
+  const [choice] = sharedMonitorChoices(state);
+  assert.deepEqual(choice.cabled, [localFingerprint, peerFingerprint]);
+  assert.deepEqual(choice.available, [localFingerprint, peerFingerprint]);
+  assert.equal(choice.side, localFingerprint);
+  assert.equal(choice.canSwap, true);
+});
+
+test("a name shared by two sets of computers resolves to the set the row names", () => {
+  const base = place(initializeArrangement(connected()), [1512, 300]);
+  const native = layoutForSave(base);
+  const state = setArrangements(place(base, [1512, 49]), [
+    { name: "Desk", crossings: 2, layout: null, members: groupSet },
+    { name: "Desk", crossings: 1, layout: native, members: pairSet },
+  ]);
+  assert.equal(arrangementByName(state, "Desk", pairSet).crossings, 1);
+  assert.equal(arrangementByName(state, "Desk", groupSet).crossings, 2);
+  assert.equal(arrangementByName(state, "Desk", null), null);
+  assert.equal(canLoadArrangement(state, "Desk", groupSet), false);
+  assert.equal(canLoadArrangement(state, "Desk", pairSet), true);
+  assert.deepEqual(offsetOf(loadArrangement(state, "Desk", pairSet)), [1512, 300]);
+});
+
+test("checking the applied layout reuses one validation per state", () => {
+  const state = place(initializeArrangement(connected()), [1512, 300]);
+  const layout = layoutForSave(state);
+  assert.equal(layoutForSave(state), layout);
+  assert.notEqual(layoutForSave(place(state, [1512, 49])), layout);
+});
+
+test("Save waits for the list of the connected group, so it never replaces a name unseen", () => {
+  const unread = place(initializeArrangement(connected()), [1512, 300]);
+  assert.equal(canSaveArrangement(unread, "Desk"), false);
+  const listed = setArrangements(unread, []);
+  assert.equal(canSaveArrangement(listed, "Desk"), true);
+  assert.equal(canSaveArrangement(staleArrangements(listed), "Desk"), false);
+  const older = setArrangements(unread, [], `${unread.view.revision}-old`);
+  assert.equal(canSaveArrangement(older, "Desk"), false);
+  assert.equal(applySharingView(listed, offView).arrangementsScope, null);
+});
+
+test("a status read asked while a command ran never lands after the command settled", () => {
+  const running = beginPending(initialSharingState(), "start");
+  const asked = running.generation;
+  for (const settled of [
+    settlePending(running, running.pending.generation),
+    failPending(running, running.pending.generation, "Refused."),
+  ]) {
+    assert.equal(isCurrentRead(settled, asked), false);
+    assert.equal(failSharingPoll(settled, asked, "No answer.").pollMessage, "");
+    assert.equal(isCurrentRead(settled, settled.generation), true);
+  }
+});
+
+test("a list read for one set of computers never answers for another at the same revision", () => {
+  const [pc, laptop] = ["b", "c"].map((c) => c.repeat(64));
+  const withPc = place(initializeArrangement(connected({ peerFingerprint: pc })), [1512, 300]);
+  const native = layoutForSave(withPc);
+  const listed = setArrangements(withPc, [{ name: "Desk", crossings: 1, layout: native }]);
+  assert.equal(arrangementsListed(listed), true);
+  assert.equal(canLoadArrangement(listed, "Desk"), true);
+  // The peer changed and the revision did not: Save, Load and Delete wait for the new list.
+  const moved = applySharingView(listed, { ...connectedView, peerFingerprint: laptop });
+  assert.equal(moved.view.revision, listed.view.revision);
+  assert.equal(arrangementsListed(moved), false);
+  assert.equal(canSaveArrangement(moved, "Desk"), false);
+  assert.equal(canLoadArrangement(moved, "Desk"), false);
+});
+
+test("a group's arrangement is forgotten through one of its paired computers", () => {
+  const [mac, pc, laptop] = ["a", "b", "c"].map((c) => c.repeat(64));
+  const trio = { name: "Desk", members: [mac, pc, laptop] };
+  assert.equal(forgetThrough(trio, [pc, laptop], null), pc);
+  assert.equal(forgetThrough(trio, [], pc), null);
+  assert.equal(forgetThrough({ name: "Desk", members: null }, [pc], pc), pc);
+  assert.equal(forgetThrough(null, [pc], pc), pc);
+});
+
+test("a first group of three, with no saved record yet, reaches the editor from its peers", () => {
+  const [, peer, third] = threeMembers();
+  // The native aggregate: no members yet, the pair fields cleared, one entry per connected peer.
+  const aggregate = {
+    ...connectedView,
+    peerDisplays: [],
+    members: [],
+    peers: [peer, third].map(({ fingerprint, platform, displays }) => ({
+      fingerprint,
+      platform,
+      phase: "connected",
+      displays,
+    })),
+  };
+  const state = initializeArrangement(applySharingView(initialSharingState(), aggregate));
+  assert.equal(state.view.recognized, true);
+  assert.deepEqual(groupFromView(state.view).order.slice(1), [peerFingerprint, thirdFingerprint]);
+  assert.equal(arrangementForSharing(state).connected, true);
 });

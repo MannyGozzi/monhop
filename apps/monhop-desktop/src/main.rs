@@ -133,20 +133,28 @@ async fn pairing_create_identity(
 ) -> Result<PairingView, String> {
     pairing_action(app, move |controller| controller.open(interface_id, true)).await
 }
+/// `interface_id` is the network the window shows; pairing must be open on that same one.
 #[tauri::command]
-async fn pairing_show_code(app: tauri::AppHandle) -> Result<PairingView, String> {
+async fn pairing_show_code(
+    app: tauri::AppHandle,
+    interface_id: String,
+) -> Result<PairingView, String> {
     let controller = app.state::<Arc<AppController>>().inner().clone();
     spawn_blocking_command(
-        move || controller.pairing_show_code(),
+        move || controller.pairing_show_code(&interface_id),
         "The pairing action did not finish. Reload pairing before continuing.",
     )
     .await?
 }
 #[tauri::command]
-async fn pairing_enter_code(app: tauri::AppHandle, code: String) -> Result<PairingView, String> {
+async fn pairing_enter_code(
+    app: tauri::AppHandle,
+    code: String,
+    interface_id: String,
+) -> Result<PairingView, String> {
     let controller = app.state::<Arc<AppController>>().inner().clone();
     spawn_blocking_command(
-        move || controller.pairing_enter_code(&code),
+        move || controller.pairing_enter_code(&code, &interface_id),
         "The pairing action did not finish. Reload pairing before continuing.",
     )
     .await?
@@ -346,11 +354,12 @@ async fn sharing_arrangement_save(
     revision: String,
     name: String,
     layout: LayoutRequest,
+    replace: bool,
 ) -> Result<Vec<arrangement_library::ArrangementView>, String> {
     let path = arrangements_path(&app)?;
     let controller = app.state::<Arc<AppController>>().inner().clone();
     spawn_blocking_command(
-        move || controller.save_arrangement(&path, &revision, &name, layout),
+        move || controller.save_arrangement(&path, &revision, &name, layout, replace),
         "The arrangement could not be saved.",
     )
     .await?

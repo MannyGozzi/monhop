@@ -1,4 +1,5 @@
 import {
+  canShowPairingCode,
   canStartPairing,
   canSubmitPairingCode,
   codeGroups,
@@ -360,7 +361,7 @@ function showParts(ctx) {
         variant: "secondary",
         size: "sm",
         iconName: "refresh-cw",
-        disabled: pairingPending || view.code === null,
+        disabled: pairingPending || view.code === null || !canShowPairingCode(ctx.pairing),
         focusKey: "pairing-new-code",
         onClick: actions.showPairingCode,
       }),
@@ -440,6 +441,29 @@ export function countdownText(left) {
   return `Expires in ${formatCountdown(left)}`;
 }
 
+// Formats the code as it is typed. Typing does not redraw the field, so it remembers what it last
+// showed; Backspace over a dash then removes the symbol in front of it rather than doing nothing.
+export function followCodeTyping(input, onEdit) {
+  let shown = input.value;
+  input.addEventListener("input", (event) => {
+    const caret = input.selectionStart ?? input.value.length;
+    let formatted = formatCodeInput(input.value, caret);
+    if (
+      event.inputType === "deleteContentBackward" &&
+      formatted.symbols === codeSymbols(shown) &&
+      formatted.caret > 0
+    ) {
+      const symbols = formatted.symbols;
+      const at = codeSymbols(input.value.slice(0, caret)).length;
+      formatted = formatCodeInput(symbols.slice(0, at - 1) + symbols.slice(at), at - 1);
+    }
+    input.value = formatted.value;
+    input.setSelectionRange(formatted.caret, formatted.caret);
+    shown = formatted.value;
+    onEdit(formatted.value);
+  });
+}
+
 function enterParts(ctx) {
   const { pairing, actions, pairingPending } = ctx;
   const error = pairing.entryError;
@@ -460,23 +484,7 @@ function enterParts(ctx) {
   });
   input.value = pairing.entry;
   input.disabled = pairingPending || !canStartPairing(pairing);
-  input.addEventListener("input", (event) => {
-    const caret = input.selectionStart ?? input.value.length;
-    let formatted = formatCodeInput(input.value, caret);
-    // Backspace over a dash removes the symbol in front of it rather than doing nothing.
-    if (
-      event.inputType === "deleteContentBackward" &&
-      formatted.symbols === codeSymbols(pairing.entry) &&
-      formatted.caret > 0
-    ) {
-      const symbols = formatted.symbols;
-      const at = codeSymbols(input.value.slice(0, caret)).length;
-      formatted = formatCodeInput(symbols.slice(0, at - 1) + symbols.slice(at), at - 1);
-    }
-    input.value = formatted.value;
-    input.setSelectionRange(formatted.caret, formatted.caret);
-    actions.editPairingCode(formatted.value);
-  });
+  followCodeTyping(input, actions.editPairingCode);
   input.addEventListener("keydown", (event) => {
     if (event.key !== "Enter") return;
     event.preventDefault();
@@ -685,7 +693,7 @@ function errorParts(ctx, { title, detail, retry, settings = null }) {
       button("New code", {
         size: "sm",
         iconName: "refresh-cw",
-        disabled: pairingPending,
+        disabled: pairingPending || !canShowPairingCode(ctx.pairing),
         focusKey: "pairing-new-code",
         onClick: actions.showPairingCode,
       }),

@@ -7,6 +7,7 @@ import {
   movePlacement,
   movingIds,
   resolvePlacement,
+  samePlacement,
   sameTransform,
   snapPlacement,
   tileRects,
@@ -29,6 +30,7 @@ import {
   seamPlaces,
   tileMarks,
   refineText,
+  removeAfterAnimation,
   setPosition,
   svgNode,
   watchSize,
@@ -209,13 +211,16 @@ export function createArrangementView(options) {
     options.resetHint ?? "Restore the last applied arrangement",
     disabled || options.canReset !== true,
   );
+  // The Apply bar re-homes both on every render; their focus keys let that render hand focus back.
   reset.dataset.arrangementReset = "true";
+  reset.dataset.focusKey = "arrangement-reset";
   reset.addEventListener("click", () => {
     refitNext = true;
     handlers.onReset?.();
   });
   const fit = controlButton("Fit", "Fit every computer in this canvas", false);
   fit.dataset.arrangementFit = "true";
+  fit.dataset.focusKey = "arrangement-fit";
   fit.addEventListener("click", () => {
     refitNext = true;
     renderScene();
@@ -265,7 +270,7 @@ export function createArrangementView(options) {
   let previewLayer = null;
   let guideLayer = null;
   // A block that leaves the group keeps fading here after `nodes`/`groupLayer` no longer hold it;
-  // it removes itself once its leave animation ends, so this layer persists across rebuilds.
+  // it removes itself once its leave animation stops, so this layer persists across rebuilds.
   const leavingLayer = svgNode("g");
   leavingLayer.classList.add("arrangement-leaving");
   leavingLayer.setAttribute("aria-hidden", "true");
@@ -408,14 +413,19 @@ export function createArrangementView(options) {
         "--segment-index",
         String(Math.max(0, groups.order.indexOf(choice.side))),
       );
+    // A model that does not list them yet leaves every computer cabled and free to choose.
+    const cabled = new Set(Array.isArray(choice.cabled) ? choice.cabled : groups.order);
+    const available = new Set(Array.isArray(choice.available) ? choice.available : groups.order);
     for (const button of control.querySelectorAll(".segmented-option")) {
       const key = button.dataset.sharedSide;
-      const locked = choice.side !== key && !choice.canSwap;
+      const locked = !available.has(key) || (choice.side !== key && !choice.canSwap);
       button.setAttribute("aria-checked", String(choice.side === key));
-      button.disabled = disabled || locked;
-      button.title = locked
-        ? `${labels[key]} would keep no display of its own.`
-        : `${choice.name} shows ${labels[key]}, so the pointer crosses onto it as that computer.`;
+      button.disabled = disabled || locked || !cabled.has(key);
+      button.title = !cabled.has(key)
+        ? `${choice.name} is not cabled to ${labels[key]}.`
+        : locked
+          ? `${labels[key]} would keep no display of its own.`
+          : `${choice.name} shows ${labels[key]}, so the pointer crosses onto it as that computer.`;
     }
   }
 
@@ -648,7 +658,7 @@ export function createArrangementView(options) {
   }
 
   // A joining group fades and scales in (`data-motion="enter"`, styled in studio-canvas.css), and a
-  // group that just left keeps its last node fading in `leavingLayer` until its leave animation ends.
+  // group that just left keeps its last node fading in `leavingLayer` until its leave animation stops.
   function enterAndLeave(changes, previousNodes) {
     if (!motionEnabled()) return;
     for (const groupKey of changes.entered) {
@@ -662,7 +672,7 @@ export function createArrangementView(options) {
       node.removeAttribute("tabindex");
       node.style.pointerEvents = "none";
       leavingLayer.append(node);
-      node.addEventListener("animationend", () => node.remove(), { once: true });
+      removeAfterAnimation(node);
     }
   }
 
@@ -778,12 +788,27 @@ export function createArrangementView(options) {
   }
 
   function moveDrag(deltaX, deltaY) {
+    trackDrag(deltaX, deltaY);
+    previewDrag();
+  }
+
+  function trackDrag(deltaX, deltaY) {
     drag.deltaX = deltaX;
     drag.deltaY = deltaY;
     drag.moved ||= Math.abs(deltaX) > 1 || Math.abs(deltaY) > 1;
     setPosition(drag.node, drag.baseX + deltaX, drag.baseY + deltaY);
+  }
+
+  // Resolves where the latest move would land; the preview is redrawn only when that place changed.
+  function previewDrag() {
+    if (drag.frame !== null) cancelAnimationFrame(drag.frame);
+    drag.frame = null;
+    const { deltaX, deltaY, preview } = drag;
+    if (preview?.deltaX === deltaX && preview.deltaY === deltaY) return;
     drag.resolved = candidateFor(deltaX, deltaY);
-    drawPreview(drag.resolved);
+    const unchanged = preview && samePreview(preview.candidate, drag.resolved);
+    drag.preview = { deltaX, deltaY, candidate: drag.resolved };
+    if (!unchanged) drawPreview(drag.resolved);
   }
 
   // A keyboard drag lifts at once; a pointer press waits for DRAG_SLOP, so a click on a display
@@ -809,6 +834,9 @@ export function createArrangementView(options) {
       deltaY: 0,
       moved: false,
       resolved: arrangement.placement,
+      // The frame that draws the next pointer preview, and what the last one drew.
+      frame: null,
+      preview: null,
     };
     if (keyboard) liftGroup();
     return node;
@@ -834,6 +862,7 @@ export function createArrangementView(options) {
     if (!drag) return null;
     const current = drag;
     drag = null;
+    if (current.frame !== null) cancelAnimationFrame(current.frame);
     if (current.lifted) {
       landing = true;
       dropped = current.moving?.group ?? null;
@@ -913,7 +942,9 @@ export function createArrangementView(options) {
       if (Math.hypot(deltaX, deltaY) < DRAG_SLOP) return;
       liftGroup();
     }
-    moveDrag(clampDelta(deltaX, stageSize.width), clampDelta(deltaY, stageSize.height));
+    // The group tracks every move; a fast mouse's several moves a frame resolve one drop preview.
+    trackDrag(clampDelta(deltaX, stageSize.width), clampDelta(deltaY, stageSize.height));
+    drag.frame ??= requestAnimationFrame(previewDrag);
   };
 
   const finishDrag = (event) => {
@@ -1031,6 +1062,8 @@ export function createArrangementView(options) {
           return;
         }
         if (drag) endDrag();
+        // Newer than anything held back for a drag, which must not be drawn over it later.
+        pending = null;
         arrangement = incoming;
         groups = arrangement.groups;
       }
@@ -1080,6 +1113,10 @@ function dedupeGuides(guides) {
     seen.add(key);
     return true;
   });
+}
+
+function samePreview(a, b) {
+  return a === b || samePlacement(a, b);
 }
 
 function clampDelta(value, extent) {

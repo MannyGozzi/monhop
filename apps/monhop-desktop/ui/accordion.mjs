@@ -48,7 +48,7 @@ const turns = new Set();
 reducedMotion.addEventListener("change", () => {
   for (const [node, entry] of glides) endGlide(node, entry.settle);
   for (const turn of turns) turn.finish();
-  for (const animation of widthGlides.values()) animation.cancel();
+  for (const { animation } of widthGlides.values()) animation.cancel();
   widthGlides.clear();
 });
 
@@ -58,23 +58,55 @@ export const ACCORDION_TOGGLE = "accordion-toggle";
 // Glides a clipping panel's height to its one child's, or to 0, with the child fading in step. The
 // state it has or heads to is a no-op, so renders never restart a glide; the other reverses it.
 export function setPanelOpen(panel, open, { instant = false } = {}) {
+  setPanelsOpen([{ panel, open, instant }]);
+}
+
+// Many panels at once read everything they need before any of them writes, so a batch lays the page
+// out twice in all: once for where the panels are drawn, once for the heights they open to.
+function setPanelsOpen(requests) {
+  // Whether each panel planned so far takes part in the layout once the batch has written.
+  const inLayout = new Map();
+  const plans = [];
+  for (const request of requests) {
+    const plan = planPanel(request, inLayout);
+    if (!plan) continue;
+    plans.push(plan);
+    inLayout.set(plan.panel, plan.glide || plan.target);
+  }
+  for (const plan of plans)
+    if (!plan.glide) endGlide(plan.panel, plan.settle);
+    else {
+      stopGlide(plan.panel);
+      plan.panel.hidden = false;
+    }
+  for (const plan of plans) if (plan.glide) plan.to = plan.target ? contentHeight(plan.panel) : 0;
+  for (const plan of plans) if (plan.glide) glidePanel(plan);
+}
+
+// What one panel needs, read before anything is written. `inLayout` says where panels earlier in the
+// batch will stand, as they would had each written before the next one read.
+function planPanel({ panel, open, instant = false }, inLayout) {
   watchContent(panel);
   const target = open === true;
   const running = glides.get(panel);
   const glidingTo = running ? running.target : null;
-  if (!panelNeedsChange({ glidingTo, hidden: panel.hidden, open: target, instant })) return;
+  if (!panelNeedsChange({ glidingTo, hidden: panel.hidden, open: target, instant })) return null;
   const settle = () => land(panel, target);
-  if (instant || !canGlide(panel)) {
-    endGlide(panel, settle);
-    return;
-  }
-  const gap = gapOf(panel);
-  const from = running || !target ? panel.getBoundingClientRect().height : 0;
-  const margin = [running ? bottomMargin(panel) : gapMargin(gap, !target), gapMargin(gap, target)];
-  const opacity = running ? contentOpacity(panel) : null;
-  stopGlide(panel);
-  panel.hidden = false;
-  const to = target ? contentHeight(panel) : 0;
+  if (instant || !canGlide(panel)) return { panel, target, settle, glide: false };
+  const gap = gapOf(panel, inLayout);
+  return {
+    panel,
+    target,
+    settle,
+    gap,
+    glide: true,
+    from: running || !target ? panel.getBoundingClientRect().height : 0,
+    margin: [running ? bottomMargin(panel) : gapMargin(gap, !target), gapMargin(gap, target)],
+    opacity: running ? contentOpacity(panel) : null,
+  };
+}
+
+function glidePanel({ panel, target, settle, gap, from, to, margin, opacity }) {
   if (!moved(to, from) && !moved(...margin)) {
     settle();
     return;
@@ -149,19 +181,50 @@ export function forgetPresence(key) {
   presences.delete(key);
 }
 
+// A forgotten computer's disclosures and keyed blocks never draw again, so the nodes they last drew
+// are let go and their glides and chevron turns end. `fragment` is the fingerprint every such key
+// carries. Returns how many keys were dropped.
+export function forgetPanels(fragment) {
+  if (!fragment) return 0;
+  let dropped = 0;
+  for (const [key, entry] of disclosures)
+    if (key.includes(fragment)) {
+      stopGlide(entry.panel);
+      const turn = entry.chevron ? turnOf(entry.chevron) : null;
+      turn?.cancel();
+      turns.delete(turn);
+      disclosures.delete(key);
+      dropped += 1;
+    }
+  for (const [key, entry] of presences)
+    if (key.includes(fragment)) {
+      if (entry.panel) stopGlide(entry.panel);
+      presences.delete(key);
+      dropped += 1;
+    }
+  return dropped;
+}
+
 // Opens or closes each presence panel once it is in the page and can be measured, before it paints.
 function placeLater(panel, open) {
   if (!unplaced.length) queueMicrotask(placePanels);
   unplaced.push({ panel, open });
 }
 
-// One on a page that is not shown cannot be measured, so it lands at once.
+// One on a page that is not shown cannot be measured, so it lands at once. The whole batch reads
+// before it writes.
 function placePanels() {
   const batch = unplaced;
   unplaced = [];
-  for (const { panel, open } of batch)
-    if (panel.isConnected)
-      setPanelOpen(panel, open, { instant: !panel.parentElement.getClientRects().length });
+  setPanelsOpen(
+    batch
+      .filter(({ panel }) => panel.isConnected)
+      .map(({ panel, open }) => ({
+        panel,
+        open,
+        instant: !panel.parentElement.getClientRects().length,
+      })),
+  );
 }
 
 // Runs after layout and before paint, so a panel drawn at its old height glides from there. An
@@ -284,32 +347,51 @@ export function glideResize(node, from) {
   if (moved(to, from)) glideHeight(node, from, to);
 }
 
-// Running width glides, apart from `glides` so a box can slide and resize at once.
+// Running width glides and the width each heads for, apart from `glides` so a box can slide and
+// resize at once.
 const widthGlides = new Map();
 
 // A box whose content changed its width (a label that grew or shrank) eases from the width it was
 // drawn at (`from`, read before the change, so a glide still running retargets from where it is).
+// A glide already heading for the new width carries on.
 export function glideWidth(node, from) {
-  widthGlides.get(node)?.cancel();
+  const running = widthGlides.get(node) ?? null;
+  if (!canGlide(node)) {
+    running?.animation.cancel();
+    widthGlides.delete(node);
+    return;
+  }
+  const to = restingWith(running?.animation, node, () => node.getBoundingClientRect().width);
+  if (running?.animation.playState === "running" && !moved(running.to, to)) return;
+  running?.animation.cancel();
   widthGlides.delete(node);
-  if (!canGlide(node)) return;
-  const to = node.getBoundingClientRect().width;
   if (!moved(to, from)) return;
   const animation = node.animate(
     { width: [`${from}px`, `${to}px`] },
     { duration: motionMs("--motion-slow"), easing: motionEase("--ease-glide") },
   );
-  widthGlides.set(node, animation);
+  const entry = { animation, to };
+  widthGlides.set(node, entry);
   animation.onfinish = () => {
-    if (widthGlides.get(node) === animation) widthGlides.delete(node);
+    if (widthGlides.get(node) === entry) widthGlides.delete(node);
   };
 }
 
 // A node that moved within the layout slides over from the client rect it was drawn in (`from`).
+// A slide already heading where the node now rests carries on.
 export function glideMove(node, from) {
+  const running = glides.get(node)?.rest ? glides.get(node) : null;
+  if (!canGlide(node)) {
+    stopGlide(node);
+    return;
+  }
+  const to = restingWith(running?.animation, node, () => node.getBoundingClientRect());
+  const heading =
+    running?.animation.playState === "running" &&
+    !moved(running.rest.left, to.left) &&
+    !moved(running.rest.top, to.top);
+  if (heading) return;
   stopGlide(node);
-  if (!canGlide(node)) return;
-  const to = node.getBoundingClientRect();
   const x = from.left - to.left;
   const y = from.top - to.top;
   if (!moved(x, 0) && !moved(y, 0)) return;
@@ -317,7 +399,19 @@ export function glideMove(node, from) {
     { transform: [`translate(${x}px, ${y}px)`, "none"] },
     { duration: motionMs("--motion-slow"), easing: motionEase("--ease-glide") },
   );
-  track(node, { animation });
+  track(node, { animation, rest: { left: to.left, top: to.top } });
+}
+
+// What `read` finds with `node`'s running glide lifted off it; the glide goes straight back at the
+// same point in its timing, so a caller can keep it when its destination has not changed.
+function restingWith(animation, node, read) {
+  const effect = animation?.playState === "running" ? animation.effect : null;
+  if (effect) effect.target = null;
+  try {
+    return read();
+  } finally {
+    if (effect) effect.target = node;
+  }
 }
 
 // Height is the one layout property animated, so what sits below glides instead of jumping; the bottom
@@ -409,15 +503,18 @@ function canGlide(node) {
   return motionEnabled() && typeof node.animate === "function";
 }
 
-// The gap `panel` adds to its container, which its margin cancels while it is closed.
-function gapOf(panel) {
+// The gap `panel` adds to its container, which its margin cancels while it is closed. `inLayout`
+// overrides what the page shows now for panels a batch is about to open or close.
+function gapOf(panel, inLayout = new Map()) {
   const host = panel.parentElement;
   if (!host) return 0;
   const style = getComputedStyle(host);
   return gapShare({
     column: style.display.endsWith("flex") && style.flexDirection === "column",
     rowGap: Number.parseFloat(style.rowGap) || 0,
-    alone: ![...host.children].some((child) => child !== panel && inFlow(child)),
+    alone: ![...host.children].some(
+      (child) => child !== panel && (inLayout.get(child) ?? inFlow(child)),
+    ),
   });
 }
 

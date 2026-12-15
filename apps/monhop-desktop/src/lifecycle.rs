@@ -212,19 +212,25 @@ impl AppController {
     }
 
     /// A code is only shown while the list has room, so no pairing can end as a trust record
-    /// without a card.
-    pub fn pairing_show_code(&self) -> Result<PairingView, String> {
+    /// without a card. A request for another network than pairing opened on is refused before
+    /// sharing pauses.
+    pub fn pairing_show_code(&self, interface_id: &str) -> Result<PairingView, String> {
         let _lease = self.gate.begin()?;
         ComputerList::load(&self.list_path()?)?.require_room()?;
+        self.pairing.require_interface(interface_id)?;
         self.release_port_for_pairing()?;
-        self.pairing.show_code()
+        self.pairing.show_code(interface_id)
     }
 
     /// A typo or a code for another network is refused before sharing pauses.
-    pub fn pairing_enter_code(&self, code: &str) -> Result<PairingView, String> {
+    pub fn pairing_enter_code(
+        &self,
+        code: &str,
+        interface_id: &str,
+    ) -> Result<PairingView, String> {
         let _lease = self.gate.begin()?;
         ComputerList::load(&self.list_path()?)?.require_room()?;
-        let entered = self.pairing.check_code(code)?;
+        let entered = self.pairing.check_code(code, interface_id)?;
         self.release_port_for_pairing()?;
         self.pairing.enter_code(entered)
     }
@@ -1167,12 +1173,14 @@ impl AppController {
         revision: &str,
         name: &str,
         layout: LayoutRequest,
+        replace: bool,
     ) -> Result<Vec<crate::arrangement_library::ArrangementView>, String> {
         let _lease = self.gate.begin()?;
         if !self.pairing.shutdown_ready() {
             return Err("Finish or cancel pairing before saving an arrangement.".into());
         }
-        self.sharing.save_arrangement(path, revision, name, layout)
+        self.sharing
+            .save_arrangement(path, revision, name, layout, replace)
     }
 
     /// Every arrangement kept for one paired computer, whether or not it is connected. Only a
