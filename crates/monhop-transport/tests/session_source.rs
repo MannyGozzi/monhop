@@ -4379,7 +4379,8 @@ fn a_windows_flick_crosses_on_the_report_that_carries_it_the_full_distance() {
     // A 1000 Hz mouse at 1600 DPI flicked fast: 30 raw counts in every 1 ms report. Three reach
     // the edge, the third's counts already pushing, then the flick carries on for `carry_on` ms.
     let counted = |carry_on: u64| 30.0 * (carry_on + 1) as f64;
-    for carry_on in [5, 7, 8, 20] {
+    // 2 and 3 ms stop short of the full distance; 4 ms reaches it exactly.
+    for carry_on in [2, 3, 4, 5, 7, 20] {
         for hook_past_edge in [false, true] {
             let mut source = windows_source();
             move_to(&mut source, Point::new(10.0, 50.0), ms(0));
@@ -4412,6 +4413,8 @@ fn a_mac_trackpad_flick_crosses_on_the_record_that_carries_it_the_full_distance(
             ([-90.0, -72.0, -60.0, -48.0, -30.0], Some(2)),
             ([-60.0, -36.0, -24.0, -30.0, -6.0], Some(4)),
             ([-60.0, -36.0, -24.0, -12.0, -6.0], None),
+            // A hard throw that stops at the edge carries 148 points in all and stays.
+            ([-140.0, -4.0, -2.0, -1.0, -1.0], None),
         ] {
             let mut source = mac_source_controller();
             move_to(&mut source, Point::new(54.0, 50.0), ms(0));
