@@ -400,7 +400,8 @@ export function hiddenDisplayIds(state, layout = state.layout) {
 }
 
 // Each monitor cabled to more than one member, with the member currently showing it and whether
-// another member could show it instead.
+// another member could show it instead. A layout saved before its copies were known as one monitor
+// can show several, which leaves the member unchosen (`side: null`).
 export function sharedMonitorChoices(state) {
   const { hidden, pairs, all } = arrangedDisplays(state);
   const gone = new Set(hidden);
@@ -408,6 +409,10 @@ export function sharedMonitorChoices(state) {
   const choices = [];
   for (const { monitor, copies } of pairs) {
     const visible = copies.filter((copy) => !gone.has(copy.display.id));
+    if (visible.length > 1) {
+      choices.push({ monitor, name: visible[0].display.name, side: null, canSwap: true });
+      continue;
+    }
     if (visible.length !== 1) continue;
     const shown = visible[0];
     const alternative = copies.find((copy) => copy !== shown);
@@ -432,7 +437,10 @@ export function setMonitorSide(state, monitor, memberKey) {
   const { hidden: before, pairs, all } = arrangedDisplays(state);
   const pair = pairs.find((candidate) => candidate.monitor === monitor);
   const copy = pair?.copies.find((candidate) => candidate.key === memberKey);
-  if (!pair || !copy || !before.includes(copy.display.id)) return state;
+  const othersShown = pair?.copies.some(
+    (candidate) => candidate !== copy && !before.includes(candidate.display.id),
+  );
+  if (!pair || !copy || (!before.includes(copy.display.id) && !othersShown)) return state;
   const others = pair.copies.filter((candidate) => candidate !== copy);
   const memberList = all.order.map((key) => ({ key, displays: all.byKey[key] }));
   const hidden = hiddenDisplaysAcross(memberList, [

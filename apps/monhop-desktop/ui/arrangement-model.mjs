@@ -96,41 +96,72 @@ export function monitorKey(value) {
   return typeof value === "string" && MONITOR_KEY.test(value) ? value : null;
 }
 
-// One physical monitor cabled to both computers appears on each side; only a key unique on its side identifies it.
+// One physical monitor cabled to both computers appears on each side; only an identity unique on its
+// side identifies it.
 export function sharedMonitors(local, peer) {
-  const locals = uniqueMonitors(local);
-  const peers = uniqueMonitors(peer);
-  return [...locals]
-    .filter(([key]) => peers.has(key))
-    .map(([monitor, a]) => ({ monitor, local: a, peer: peers.get(monitor) }));
+  return sharedMonitorsAcross([
+    { key: "local", displays: local },
+    { key: "peer", displays: peer },
+  ]).map(({ monitor, copies }) => ({ monitor, local: copies[0].display, peer: copies[1].display }));
 }
 
 // The N-computer generalization of `sharedMonitors`: every copy of a monitor cabled to more than one
-// member, in member order. `members` is the same `{key, displays}` list `computerGroups` takes.
+// member, in member order. `members` is the same `{key, displays}` list `computerGroups` takes. Copies
+// pair by their exact key. A monitor can report another product code on each input it is cabled
+// through (a Dell's DisplayPort and HDMI ports), so copies left unpaired pair by vendor, real serial
+// and name, named by the lowest of their keys.
 export function sharedMonitorsAcross(members) {
-  const byMonitor = new Map();
-  for (const member of Array.isArray(members) ? members : []) {
-    const key = typeof member?.key === "string" ? member.key : null;
-    if (!key) continue;
-    for (const [monitor, display] of uniqueMonitors(member.displays)) {
-      if (!byMonitor.has(monitor)) byMonitor.set(monitor, []);
-      byMonitor.get(monitor).push({ key, display });
-    }
-  }
-  const pairs = [];
-  for (const [monitor, copies] of byMonitor) if (copies.length > 1) pairs.push({ monitor, copies });
-  return pairs;
+  const list = (Array.isArray(members) ? members : []).filter(
+    (member) => typeof member?.key === "string" && member.key,
+  );
+  const exact = copiesBy(list, exactIdentity);
+  const paired = new Set(exact.flatMap(({ copies }) => copies.map((copy) => copy.display)));
+  const loose = copiesBy(list, looseIdentity, (display) => !paired.has(display));
+  return [
+    ...exact.map(({ identity, copies }) => ({ monitor: identity, copies })),
+    ...loose.map(({ copies }) => ({
+      monitor: copies.map((copy) => copy.display.monitor).toSorted()[0],
+      copies,
+    })),
+  ];
 }
 
-function uniqueMonitors(displays) {
-  const counts = new Map();
-  for (const d of Array.isArray(displays) ? displays : [])
-    if (typeof d?.monitor === "string" && d.monitor)
-      counts.set(d.monitor, (counts.get(d.monitor) ?? 0) + 1);
-  const unique = new Map();
-  for (const d of Array.isArray(displays) ? displays : [])
-    if (counts.get(d?.monitor) === 1) unique.set(d.monitor, d);
-  return unique;
+// Each member's displays grouped across members by `identity`. A value repeated within one member
+// identifies none of its displays, and only displays `eligible` accepts join a group.
+function copiesBy(members, identity, eligible = () => true) {
+  const byIdentity = new Map();
+  for (const member of members) {
+    const displays = Array.isArray(member.displays) ? member.displays : [];
+    const counts = new Map();
+    for (const display of displays) {
+      const value = identity(display);
+      if (value) counts.set(value, (counts.get(value) ?? 0) + 1);
+    }
+    for (const display of displays) {
+      const value = identity(display);
+      if (!value || counts.get(value) !== 1 || !eligible(display)) continue;
+      if (!byIdentity.has(value)) byIdentity.set(value, []);
+      byIdentity.get(value).push({ key: member.key, display });
+    }
+  }
+  return [...byIdentity]
+    .filter(([, copies]) => copies.length > 1)
+    .map(([value, copies]) => ({ identity: value, copies }));
+}
+
+function exactIdentity(display) {
+  return typeof display?.monitor === "string" && display.monitor ? display.monitor : null;
+}
+
+// Serials a monitor without a real one reports, which identify the model at best.
+const PLACEHOLDER_SERIALS = new Set(["00000000", "01010101"]);
+
+function looseIdentity(display) {
+  const key = monitorKey(display?.monitor);
+  const name = typeof display?.name === "string" ? display.name.trim() : "";
+  if (!key || !name) return null;
+  const [vendor, , serial] = key.split("-");
+  return PLACEHOLDER_SERIALS.has(serial) ? null : `${vendor}-${serial}-${name}`;
 }
 
 // The displays left out of the picture: the ones `chosen` marks not in use, or by default the peer's

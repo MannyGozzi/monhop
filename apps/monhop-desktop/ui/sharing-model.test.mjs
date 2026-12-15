@@ -967,6 +967,39 @@ test("a monitor cabled to both computers is arranged once and either computer ca
   assert.equal(canResetArrangement(reset), false);
 });
 
+test("a stored layout showing both inputs of one monitor offers the choice of which computer it shows", () => {
+  // The same Dell reports one product code on the Mac's HDMI input and another on the PC's DisplayPort.
+  const dellView = {
+    localDisplays: [connectedView.localDisplays[0], { ...macTwin, monitor: "10ac-d0e5-30305455" }],
+    peerDisplays: [
+      connectedView.peerDisplays[0],
+      { ...windowsTwin, monitor: "10ac-d0e6-30305455" },
+    ],
+  };
+  const fresh = initializeArrangement(connected(dellView));
+  assert.deepEqual(hiddenDisplayIds(fresh), ["88"]);
+  // A layout applied while the two inputs looked like two monitors kept both in the picture.
+  const both = setDisplayInUse(fresh, "88", true);
+  const stored = applySharingView(connected(dellView), {
+    ...connectedView,
+    ...dellView,
+    sync: { state: "applied", message: "" },
+    synchronizedLayout: layoutForSave(both),
+  });
+  assert.deepEqual(hiddenDisplayIds(stored), []);
+  assert.deepEqual(sharedMonitorChoices(stored), [
+    { monitor: "10ac-d0e5-30305455", name: "Desk Monitor", side: null, canSwap: true },
+  ]);
+  const onMac = setMonitorSide(stored, "10ac-d0e5-30305455", "local");
+  assert.deepEqual(hiddenDisplayIds(onMac), ["88"]);
+  assert.equal(arrangementForSharing(onMac).connected, true);
+  assert.ok(
+    layoutForSave(onMac).links.every(
+      (link) => link.fromDisplay !== "88" && link.toDisplay !== "88",
+    ),
+  );
+});
+
 test("a computer with only the shared monitor cannot give it away", () => {
   const lone = { ...windowsTwin, primary: true };
   let state = initializeArrangement(
@@ -1003,8 +1036,13 @@ test("any display can be marked not in use, and the last one a computer has stay
   const both = setDisplayInUse(state, "88", true);
   assert.deepEqual(hiddenDisplayIds(both), []);
   assert.equal(arrangementForSharing(both).connected, true);
-  assert.deepEqual(sharedMonitorChoices(both), []);
+  // With both copies showing no computer is chosen, and choosing one takes the other copy out.
+  assert.deepEqual(sharedMonitorChoices(both), [
+    { monitor: sharedKey, name: "Desk Monitor", side: null, canSwap: true },
+  ]);
   assert.deepEqual(layoutForSave(both).arrangement.hidden, []);
+  assert.deepEqual(hiddenDisplayIds(setMonitorSide(both, sharedKey, "peer")), ["77"]);
+  assert.deepEqual(hiddenDisplayIds(setMonitorSide(both, sharedKey, "local")), ["88"]);
   // Turning the peer's own display off while both shared copies show still protects its last one.
   const noPeerMain = setDisplayInUse(both, peerId, false);
   assert.deepEqual(hiddenDisplayIds(noPeerMain), [peerId]);

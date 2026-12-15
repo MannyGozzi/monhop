@@ -401,10 +401,13 @@ export function createArrangementView(options) {
     const item = [...sharedRow.children].find((node) => node.dataset.sharedItem === choice.monitor);
     if (!item) return;
     const control = item.querySelector(".segmented");
-    control.style.setProperty(
-      "--segment-index",
-      String(Math.max(0, groups.order.indexOf(choice.side))),
-    );
+    // With no computer chosen yet the thumb fades out where it stands rather than marking one.
+    control.dataset.chosen = String(choice.side !== null);
+    if (choice.side !== null)
+      control.style.setProperty(
+        "--segment-index",
+        String(Math.max(0, groups.order.indexOf(choice.side))),
+      );
     for (const button of control.querySelectorAll(".segmented-option")) {
       const key = button.dataset.sharedSide;
       const locked = choice.side !== key && !choice.canSwap;

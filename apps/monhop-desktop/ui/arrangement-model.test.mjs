@@ -424,6 +424,47 @@ const shared = () => {
   };
 };
 
+test("a monitor reporting another product code on each input still pairs by vendor, serial and name", () => {
+  // The Dell on the HDMI input the Mac uses and the DisplayPort input the PC uses.
+  const dell = (id, product, extra = {}) => ({
+    ...monitor(id, 100, 0, 100, 100),
+    name: "S2719DGF",
+    monitor: `10ac-${product}-30305455`,
+    ...extra,
+  });
+  const local = [monitor("1", 0, 0, 100, 100, true), dell("2", "d0e5")];
+  const peer = [monitor("3", 0, 0, 100, 100, true), dell("4", "d0e6")];
+  const pairs = sharedMonitors(local, peer);
+  assert.deepEqual(
+    pairs.map((p) => [p.monitor, p.local.id, p.peer.id]),
+    [["10ac-d0e5-30305455", "2", "4"]],
+  );
+  assert.deepEqual(hiddenDisplays(local, peer), ["4"]);
+  // The name is the monitor's model either way, so it settles the pairing on both computers alike.
+  assert.deepEqual(
+    sharedMonitors(peer, local).map((p) => [p.monitor, p.local.id, p.peer.id]),
+    [["10ac-d0e5-30305455", "4", "2"]],
+  );
+  // A placeholder serial, another serial, another name or another vendor is another monitor.
+  for (const other of [
+    dell("4", "d0e6", { monitor: "10ac-d0e6-00000000" }),
+    dell("4", "d0e6", { monitor: "10ac-d0e6-01010101" }),
+    dell("4", "d0e6", { monitor: "10ac-d0e6-30305456" }),
+    dell("4", "d0e6", { name: "S2721DGF" }),
+    dell("4", "d0e6", { monitor: "1e6d-d0e6-30305455" }),
+    dell("4", "d0e6", { name: "" }),
+  ])
+    assert.deepEqual(sharedMonitors(local, [peer[0], other]), []);
+  // Two such copies on one computer leave it ambiguous which one is the other's.
+  assert.deepEqual(sharedMonitors(local, [...peer, dell("5", "d0e7", { origin: [200, 0] })]), []);
+  // An exact match pairs first, and a display it paired is never also paired loosely.
+  const exact = [monitor("6", 0, 0, 100, 100, true), dell("7", "d0e5"), dell("8", "d0e6")];
+  assert.deepEqual(
+    sharedMonitors(local, exact).map((p) => [p.local.id, p.peer.id]),
+    [["2", "7"]],
+  );
+});
+
 test("a monitor cabled to both computers is drawn once, on the peer's copy unless marked otherwise", () => {
   const { key, local, peer } = shared();
   const pairs = sharedMonitors(local, peer);
