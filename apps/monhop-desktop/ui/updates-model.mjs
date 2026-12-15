@@ -92,6 +92,11 @@ export function withSharingActive(view, sharingActive, sharingNewer = true) {
     : view;
 }
 
+// Reads are stamped when asked; one asked before the view in hand would undo a newer event.
+export function isNewerRead(askedAt, heldAt) {
+  return askedAt > heldAt;
+}
+
 export function canCheck(view) {
   return !view.sharingActive && !BUSY_PHASES.has(view.phase);
 }

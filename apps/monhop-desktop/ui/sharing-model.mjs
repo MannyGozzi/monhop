@@ -156,12 +156,18 @@ export function applySharingView(state, value) {
   // A draft is checked against the displays only once the link is connected; while it dials, nothing is known yet.
   const previouslyConnected = Boolean(previous) && isConnected({ view: previous });
   const revisionChanged = Boolean(previous) && previous.revision !== view.revision;
-  if (isConnected(next) && (!previouslyConnected || revisionChanged)) {
+  // A computer can join or leave without a new revision; the draft is checked again then too.
+  const membersChanged =
+    Boolean(previous) && linkedMembers(previous).join(",") !== linkedMembers(view).join(",");
+  if (isConnected(next) && (!previouslyConnected || revisionChanged || membersChanged)) {
     if (!draftFits(next)) {
       next = {
         ...next,
         layout: { ...emptyLayout(), hidden: next.layout.hidden },
-        message: revisionChanged ? "The displays changed. Arrange them again." : next.message,
+        message:
+          revisionChanged || membersChanged
+            ? "The displays changed. Arrange them again."
+            : next.message,
       };
     }
   }
@@ -1185,16 +1191,44 @@ export function normalizeArrangementName(value) {
     : "";
 }
 
+// Entries made for any other set of computers than the editor's are not its to list.
 export function setArrangements(state, value, listedFor = arrangementsScope(state.view)) {
-  return { ...state, arrangements: normalizeArrangements(value), arrangementsScope: listedFor };
+  const peers = arrangedPeers(state.view);
+  const arrangements = normalizeArrangements(value).filter((entry) => madeWith(entry, peers));
+  return { ...state, arrangements, arrangementsScope: listedFor };
 }
 
-// The connected group's revision and its computers as the library keys a set, since membership can
-// change without a new revision. A member an older view leaves unnamed counts as one unknown.
+// The connected group's revision and the computers it arranges besides this one, since membership
+// can change without a new revision.
 export function arrangementsScope(view) {
   if (view?.revision == null || !groupFromView(view)) return null;
-  const members = linkedMembers(view).map((member) => member ?? "?");
-  return `${view.revision}|${membersKey(members.toSorted())}`;
+  return `${view.revision}|${membersKey(arrangedPeers(view))}`;
+}
+
+// The other computers the editor arranges, sorted: the enabled list Rust saves with, which keeps a
+// computer that is offline, else the connected computers the view names.
+export function arrangedPeers(view) {
+  const enabled = Array.isArray(view?.enabled) ? view.enabled : [];
+  return enabled.length ? enabled.toSorted() : shownPeers(view);
+}
+
+// The other computers the editor draws, sorted, or none while one is unnamed. A view names this
+// computer only once a record is applied, and Rust counts it in every save anyway.
+export function shownPeers(view) {
+  const group = view ? groupFromView(view) : null;
+  if (!group) return [];
+  const peers = group.order.map((key) => group.byKey[key]).filter((member) => !member.local);
+  return peers.every((member) => member.fingerprint)
+    ? peers.map((member) => member.fingerprint).toSorted()
+    : [];
+}
+
+// An entry's set is this computer plus exactly `peers`; one without members is an older list's.
+function madeWith(entry, peers) {
+  if (!Array.isArray(entry.members) || !peers.length) return true;
+  return (
+    entry.members.length === peers.length + 1 && peers.every((peer) => entry.members.includes(peer))
+  );
 }
 
 // Every computer of the group a view describes, this one included; null where a view leaves one

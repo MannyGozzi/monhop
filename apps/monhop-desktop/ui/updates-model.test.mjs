@@ -3,9 +3,10 @@ import test from "node:test";
 
 import {
   canCheck,
-  checkHint,
   canInstall,
+  checkHint,
   installHint,
+  isNewerRead,
   normalizeUpdatesView,
   updatesStatusText,
   withSharingActive,
@@ -179,4 +180,18 @@ test("the update buttons follow the newest sharing view, not the one the updates
   assert.equal(withSharingActive(sampledWhileSharing, undefined), sampledWhileSharing);
   // A sharing view read before this updates view is older news.
   assert.equal(withSharingActive(sampledWhileSharing, false, false), sampledWhileSharing);
+});
+
+test("an updates reply asked before the newest event never replaces it", () => {
+  let readSequence = 0;
+  let held = { view: null, at: 0 };
+  const accept = (view, askedAt = ++readSequence) => {
+    if (isNewerRead(askedAt, held.at)) held = { view, at: askedAt };
+  };
+  const statusAsked = ++readSequence;
+  accept({ phase: "ready", sharingActive: true });
+  accept({ phase: "idle", sharingActive: false }, statusAsked);
+  assert.deepEqual(held.view, { phase: "ready", sharingActive: true });
+  accept({ phase: "idle", sharingActive: false });
+  assert.equal(held.view.phase, "idle");
 });

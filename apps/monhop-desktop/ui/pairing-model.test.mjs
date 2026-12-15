@@ -32,6 +32,7 @@ import {
   pairingRole,
   pairingStep,
   settlePairingCommand,
+  settledRuns,
   spokenCode,
   withPairingNetwork,
 } from "./pairing-model.mjs";
@@ -440,4 +441,31 @@ test("Cancel pressed while New code is on its way waits for that start, like lea
     "after-start",
   );
   assert.equal(leavePairingPlan({ pending: false, operation: null, live: true }), "cancel");
+});
+
+test("Show from This Mac waits for the entry snapshot and the pairing open it starts", async () => {
+  const order = [];
+  let snapshot = null;
+  let pairingOpen = null;
+  const later = (label, then) =>
+    new Promise((resolve) => {
+      setTimeout(() => {
+        order.push(label);
+        then?.();
+        resolve();
+      }, 0);
+    }).finally(() => {
+      if (snapshot?.label === label) snapshot = null;
+      if (pairingOpen?.label === label) pairingOpen = null;
+    });
+  // The snapshot finds a new network as it ends, which reopens pairing on it.
+  snapshot = Object.assign(
+    later("snapshot", () => {
+      pairingOpen = Object.assign(later("open"), { label: "open" });
+    }),
+    { label: "snapshot" },
+  );
+  await settledRuns(() => snapshot ?? pairingOpen);
+  order.push("show");
+  assert.deepEqual(order, ["snapshot", "open", "show"]);
 });

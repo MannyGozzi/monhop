@@ -1174,13 +1174,14 @@ impl AppController {
         name: &str,
         layout: LayoutRequest,
         replace: bool,
+        members: &[String],
     ) -> Result<Vec<crate::arrangement_library::ArrangementView>, String> {
         let _lease = self.gate.begin()?;
         if !self.pairing.shutdown_ready() {
             return Err("Finish or cancel pairing before saving an arrangement.".into());
         }
         self.sharing
-            .save_arrangement(path, revision, name, layout, replace)
+            .save_arrangement(path, revision, name, layout, replace, members)
     }
 
     /// Every arrangement kept for one paired computer, whether or not it is connected. Only a
@@ -1194,23 +1195,20 @@ impl AppController {
     }
 
     /// Forgets one of that computer's arrangements and lists what is left; no connection needed.
-    /// `members` names the entry's computers when several of that name include it.
+    /// `members` names the entry's computers as the window showed them; only the entry of exactly
+    /// those computers is forgotten.
     pub fn forget_arrangement(
         &self,
         fingerprint: &str,
         name: &str,
-        members: Option<&[String]>,
+        members: &[String],
     ) -> Result<Vec<crate::arrangement_library::ArrangementView>, String> {
         let _lease = self.gate.begin()?;
         let members = members
-            .map(|members| {
-                members
-                    .iter()
-                    .map(|member| parse_fingerprint(member).map(|member| member.full_hex()))
-                    .collect::<Result<Vec<_>, _>>()
-            })
-            .transpose()?;
-        self.arrangement_views(fingerprint, Some((name, members.as_deref())))
+            .iter()
+            .map(|member| parse_fingerprint(member).map(|member| member.full_hex()))
+            .collect::<Result<Vec<_>, _>>()?;
+        self.arrangement_views(fingerprint, Some((name, Some(members.as_slice()))))
     }
 
     fn arrangement_views(
@@ -1223,6 +1221,9 @@ impl AppController {
         // This library is this computer's own, so an entry belongs to whichever computers its
         // record names; nothing else has to be resolved before listing or forgetting.
         let peer_hex = peer.full_hex();
+        let _library = forget
+            .is_some()
+            .then(crate::arrangement_library::hold_library);
         let mut library = ArrangementLibrary::load(&library_path)
             .map_err(|_| crate::sharing::ARRANGEMENTS_UNREADABLE.to_owned())?;
         if let Some((name, members)) = forget {
@@ -2181,11 +2182,16 @@ mod tests {
         assert!(listed[0].layout.is_none());
         let other = "C".repeat(64);
         assert!(controller.arrangements_for(&other).unwrap().is_empty());
-        assert!(controller.forget_arrangement(&other, "Desk", None).is_err());
+        let shown = listed[0].members.clone();
+        assert!(
+            controller
+                .forget_arrangement(&other, "Desk", &shown)
+                .is_err()
+        );
         assert!(controller.arrangements_for("not a fingerprint").is_err());
         assert!(
             controller
-                .forget_arrangement(&peer, "Desk", None)
+                .forget_arrangement(&peer, "Desk", &shown)
                 .unwrap()
                 .is_empty()
         );
@@ -2305,26 +2311,25 @@ mod tests {
 
         // The members name the one to forget, in any case and order.
         let three = [c.to_uppercase(), a.clone(), b.clone()];
-        let left = controller
-            .forget_arrangement(&b, "Desk", Some(&three[..]))
-            .unwrap();
+        let left = controller.forget_arrangement(&b, "Desk", &three).unwrap();
         assert_eq!(members(&left), [vec![a.clone(), b.clone()]]);
         // Members naming no entry, or not a computer at all, forget nothing.
+        assert!(controller.forget_arrangement(&b, "Desk", &three).is_err());
         assert!(
             controller
-                .forget_arrangement(&b, "Desk", Some(&three[..]))
-                .is_err()
-        );
-        assert!(
-            controller
-                .forget_arrangement(&b, "Desk", Some(&["not a fingerprint".to_owned()][..]))
+                .forget_arrangement(&b, "Desk", &["not a fingerprint".to_owned()])
                 .is_err()
         );
         assert_eq!(controller.arrangements_for(&b).unwrap().len(), 1);
-        // Without members the only entry of that name goes.
+        // Another set than the entry's forgets nothing; its own set forgets it.
         assert!(
             controller
-                .forget_arrangement(&b, "Desk", None)
+                .forget_arrangement(&b, "Desk", &[b.clone(), c.clone()])
+                .is_err()
+        );
+        assert!(
+            controller
+                .forget_arrangement(&b, "Desk", &[a.clone(), b.clone()])
                 .unwrap()
                 .is_empty()
         );
@@ -2378,7 +2383,7 @@ mod tests {
         assert!(controller.arrangements_for(&peer).unwrap().is_empty());
         // Whatever writes still waits for the pass to end.
         assert!(controller.computers_rename(&peer, "Desk").is_err());
-        assert!(controller.forget_arrangement(&peer, "Desk", None).is_err());
+        assert!(controller.forget_arrangement(&peer, "Desk", &[]).is_err());
         drop(pass);
         assert!(controller.computers_load().is_ok());
         let _ = std::fs::remove_dir_all(folder);

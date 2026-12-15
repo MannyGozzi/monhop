@@ -213,6 +213,15 @@ struct Attempt {
     role: PairingRole,
     interface_id: String,
     local: PairingOffer,
+    network: Option<OpenedNetwork>,
+}
+
+/// Which network pairing opened on, beyond its adapter and address: the attachment's identity and
+/// the prefix, so another network on the same adapter at the same address is not mistaken for it.
+#[derive(Clone, PartialEq, Eq)]
+struct OpenedNetwork {
+    attachment: Vec<u8>,
+    prefix_len: u8,
 }
 
 /// What the attempt's worker does: show a fresh code, or dial the computer showing `code`.
@@ -256,6 +265,7 @@ struct PairingState {
     generation: u64,
     interface_id: Option<String>,
     local: Option<PairingOffer>,
+    network: Option<OpenedNetwork>,
     /// Every computer paired with this identity, as read when pairing opened.
     saved: Vec<ConfirmedPeerRecord>,
     attempt: Option<Attempt>,
@@ -450,6 +460,7 @@ impl PairingController {
             state.attempt = None;
             state.saved.clear();
             state.local = None;
+            state.network = None;
             state.control = None;
             state.interface_id = Some(interface_id.clone());
             state.view = PairingView::default();
@@ -471,7 +482,7 @@ impl PairingController {
                 .map_err(display_error)?
                 .with_platform(local_platform());
             let saved = read_saved(&NativePeerStore, identity.fingerprint())?;
-            Ok::<_, String>(Some((local, saved)))
+            Ok::<_, String>(Some((local, saved, adapter.network())))
         })();
         let mut state = lock(&self.state);
         if state.generation != generation || self.shutting_down.load(Ordering::Acquire) {
@@ -482,9 +493,10 @@ impl PairingController {
                 state.view.phase = "identity-missing";
                 state.view.message = "Create an identity for this computer. Its private key stays in OS-protected storage.".into();
             }
-            Ok(Some((local, saved))) => {
+            Ok(Some((local, saved, network))) => {
                 state.view.local_fingerprint = Some(local.fingerprint().full_hex());
                 state.local = Some(local);
+                state.network = Some(network);
                 state.saved = saved;
                 state.view.phase = "ready";
                 state.view.message = READY.into();
@@ -522,12 +534,14 @@ impl PairingController {
     pub fn check_code(&self, typed: &str, interface_id: &str) -> Result<EnteredCode, String> {
         self.require_open_app()?;
         let code = PairingCode::parse(typed).map_err(display_error)?;
-        {
+        let (endpoint, network) = {
             let state = lock(&self.state);
-            state.local.as_ref().ok_or(OPEN_FIRST)?;
+            let local = state.local.as_ref().ok_or(OPEN_FIRST)?;
             opened_on(&state, interface_id)?;
-        }
+            (local.endpoint(), state.network.clone())
+        };
         let adapter = selected_adapter(interface_id)?;
+        still_opened_on(&adapter, endpoint, network.as_ref())?;
         let showing = code
             .showing_address(adapter.address, adapter.prefix_len)
             .map_err(display_error)?;
@@ -695,6 +709,7 @@ fn begin_attempt(
 ) -> Result<(Attempt, Arc<PairingControl>), String> {
     let local = state.local.clone().ok_or(OPEN_FIRST)?;
     let interface_id = state.interface_id.clone().ok_or(OPEN_FIRST)?;
+    let network = state.network.clone();
     if !matches!(state.view.phase, "ready" | "error" | "paired") {
         return Err(STILL_FINISHING.into());
     }
@@ -704,6 +719,7 @@ fn begin_attempt(
         role,
         interface_id,
         local,
+        network,
     };
     let control = Arc::new(PairingControl::new(role));
     state.attempt = Some(attempt.clone());
@@ -882,9 +898,7 @@ async fn run_session(
         return Err("This computer's identity changed. Open pairing again.".into());
     }
     let adapter = selected_adapter(&attempt.interface_id)?;
-    if adapter.local() != attempt.local.endpoint() {
-        return Err("The selected network address changed. Open pairing again.".into());
-    }
+    still_opened_on(&adapter, attempt.local.endpoint(), attempt.network.as_ref())?;
     control.check()?;
     let (endpoint, connection, code) = match job {
         Job::Show => {
@@ -1133,9 +1147,29 @@ struct SelectedAdapter {
     index: u32,
     address: Ipv4Addr,
     prefix_len: u8,
+    attachment: Vec<u8>,
+}
+
+/// The adapter still sits on the network pairing opened on, at the address it opened with.
+fn still_opened_on(
+    adapter: &SelectedAdapter,
+    endpoint: SocketAddrV4,
+    opened: Option<&OpenedNetwork>,
+) -> Result<(), String> {
+    if adapter.local() != endpoint || opened != Some(&adapter.network()) {
+        return Err("The selected network changed. Open pairing again.".into());
+    }
+    Ok(())
 }
 
 impl SelectedAdapter {
+    fn network(&self) -> OpenedNetwork {
+        OpenedNetwork {
+            attachment: self.attachment.clone(),
+            prefix_len: self.prefix_len,
+        }
+    }
+
     fn local(&self) -> SocketAddrV4 {
         SocketAddrV4::new(self.address, PAIRING_PORT)
     }
@@ -1170,19 +1204,21 @@ fn selected_adapter(interface_id: &str) -> Result<SelectedAdapter, String> {
     let adapter = matches
         .next()
         .ok_or("That physical network is no longer available. Check status and choose again.")?;
+    let unrecognized = "This network is not recognized as connected physical Wi-Fi or Ethernet. Check its status first.";
     if matches.next().is_some()
         || !adapter.physical
         || !adapter.up
         || !(adapter.wifi || adapter.ethernet)
-        || adapter.attachment.is_none()
     {
-        return Err("This network is not recognized as connected physical Wi-Fi or Ethernet. Check its status first.".into());
+        return Err(unrecognized.into());
     }
+    let attachment = adapter.attachment.ok_or(unrecognized)?;
     Ok(SelectedAdapter {
         stable_id: adapter.stable_id,
         index: adapter.index,
         address: adapter.address,
         prefix_len: adapter.prefix_len,
+        attachment,
     })
 }
 
@@ -1734,6 +1770,32 @@ mod tests {
     }
 
     #[test]
+    fn another_network_on_the_same_adapter_and_address_is_not_the_one_opened() {
+        let adapter = |attachment: &[u8], prefix_len| SelectedAdapter {
+            stable_id: "en0".into(),
+            index: 4,
+            address: Ipv4Addr::new(192, 168, 1, 2),
+            prefix_len,
+            attachment: attachment.to_vec(),
+        };
+        let opened = adapter(b"home", 24);
+        let endpoint = opened.local();
+        let network = opened.network();
+        assert!(still_opened_on(&opened, endpoint, Some(&network)).is_ok());
+        for moved in [adapter(b"office", 24), adapter(b"home", 16)] {
+            assert_eq!(
+                still_opened_on(&moved, endpoint, Some(&network))
+                    .err()
+                    .as_deref(),
+                Some("The selected network changed. Open pairing again.")
+            );
+        }
+        assert!(still_opened_on(&opened, endpoint, None).is_err());
+        let elsewhere = "192.168.1.3:24872".parse().unwrap();
+        assert!(still_opened_on(&opened, elsewhere, Some(&network)).is_err());
+    }
+
+    #[test]
     fn completed_pairings_are_handed_over_once() {
         let (_, _, record) = fixtures();
         let controller = PairingController::default();
@@ -1992,6 +2054,7 @@ mod tests {
                 identity.certificate_der(),
             )
             .unwrap(),
+            network: None,
         };
         let control = Arc::new(PairingControl::new(PairingRole::Showing));
         control.stop(STOPPED);

@@ -2,6 +2,7 @@ import { computerStatus, isSessionStatus } from "./computer-status.mjs";
 import { displayName, findComputer } from "./computers-model.mjs";
 import { pairingStep, platformLabel } from "./pairing-model.mjs";
 import {
+  arrangedPeers,
   arrangementForSharing,
   arrangementResetTarget,
   arrangementsListed,
@@ -118,6 +119,7 @@ export function captureCanvas() {
 export function renderCanvas(nodes, ctx) {
   canvasStage = nodes.canvasStage;
   canvasPane = nodes.canvasPane;
+  noteApplyReach(ctx.sharing);
   watchStage(nodes.canvasStage);
   renderBanners(nodes.canvasBanners, ctx);
   const mode = canvasMode(ctx);
@@ -669,7 +671,7 @@ function savedView(ctx) {
     if (picture) draw(context);
     const applied = hasAppliedLayout(context.sharing) && !isSessionStatus(context.status);
     // Named while shown only, so the words never change under the toast's fade.
-    const words = `Applied on ${everyComputer(context.sharing)}`;
+    const words = receiptWords(context.sharing);
     if (applied && words !== toastWords) {
       toastWords = words;
       toast.firstElementChild.replaceWith(badge(words, "success", "check"));
@@ -1202,9 +1204,26 @@ const NOTE_KEY = "apply-bar-note";
 // Apply reaches the computers connected now, so the words name only those. One offline is carried
 // with the displays it showed last and is sent the newer arrangement once it connects again.
 function everyComputer(sharing) {
-  const { total, connected } = groupReach(sharing);
-  if (connected < total) return `the ${connected} connected computers`;
+  return reachWords(groupReach(sharing));
+}
+
+function reachWords({ total, connected }) {
+  if (connected < total) return `the ${connected} connected computer${connected === 1 ? "" : "s"}`;
   return total > 2 ? `all ${total} computers` : "both computers";
+}
+
+// What the last apply reached, taken while its links were up: its receipt outlives them.
+let appliedReach = null;
+function noteApplyReach(sharing) {
+  const sync = sharing.view?.sync?.state;
+  const applying =
+    sharing.pending?.kind === "apply" || ["sending", "receiving", "applied"].includes(sync);
+  const reach = groupReach(sharing);
+  if (applying && reach.connected >= 2) appliedReach = reach;
+}
+
+function receiptWords(sharing) {
+  return `Applied on ${reachWords(appliedReach ?? groupReach(sharing))}`;
 }
 
 // A view is replaced, never changed, so each one is counted once however many words ask.
@@ -1399,7 +1418,7 @@ function syncStatus(ctx, changed) {
     );
   } else if (appliedDraft(sharing)) {
     line.dataset.tone = "success";
-    line.append(badge(`Applied on ${everyComputer(sharing)}`, "success", "check"));
+    line.append(badge(receiptWords(sharing), "success", "check"));
   } else if (sync.state === "rejected") {
     line.dataset.tone = "danger";
     const other = groupSize(sharing) > 2 ? "A computer" : "The other computer";
@@ -1512,10 +1531,19 @@ function showSavedMenu(nodes, ctx, animate) {
         savable: !busy && canSave,
         canSave,
         listed: arrangementsListed(sharing),
+        members: draftMemberKeys(sharing),
         tones: memberTones(ctx),
         animate: animate && steady,
       }),
   });
+}
+
+// The draft's computers as the library keys a set, sorted; null while the view leaves one unnamed.
+// The other computers only: a pair's view names this computer once a record is applied, and Rust
+// adds it before checking the set.
+function draftMemberKeys(sharing) {
+  const peers = arrangedPeers(sharing.view);
+  return peers.length ? peers : null;
 }
 
 function previewOf(sharing, entry) {

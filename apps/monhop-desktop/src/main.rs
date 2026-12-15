@@ -355,11 +355,12 @@ async fn sharing_arrangement_save(
     name: String,
     layout: LayoutRequest,
     replace: bool,
+    members: Vec<String>,
 ) -> Result<Vec<arrangement_library::ArrangementView>, String> {
     let path = arrangements_path(&app)?;
     let controller = app.state::<Arc<AppController>>().inner().clone();
     spawn_blocking_command(
-        move || controller.save_arrangement(&path, &revision, &name, layout, replace),
+        move || controller.save_arrangement(&path, &revision, &name, layout, replace, &members),
         "The arrangement could not be saved.",
     )
     .await?
@@ -385,11 +386,11 @@ async fn sharing_arrangement_forget(
     app: tauri::AppHandle,
     fingerprint: String,
     name: String,
-    members: Option<Vec<String>>,
+    members: Vec<String>,
 ) -> Result<Vec<arrangement_library::ArrangementView>, String> {
     let controller = app.state::<Arc<AppController>>().inner().clone();
     spawn_blocking_command(
-        move || controller.forget_arrangement(&fingerprint, &name, members.as_deref()),
+        move || controller.forget_arrangement(&fingerprint, &name, &members),
         "The arrangement could not be forgotten.",
     )
     .await?

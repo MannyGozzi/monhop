@@ -6,8 +6,13 @@ import { installFakeDom } from "./fake-dom.test-support.mjs";
 const { document, event } = installFakeDom();
 const { canvasMode, captureCanvas, renderCanvas, settleCanvas } =
   await import("./screen-displays.mjs");
-const { applySharingView, initialSharingState, initializeArrangement, placeArrangement } =
-  await import("./sharing-model.mjs");
+const {
+  applySharingView,
+  initialSharingState,
+  initializeArrangement,
+  placeArrangement,
+  setArrangements,
+} = await import("./sharing-model.mjs");
 
 const display = (id, name, size) => ({ id, name, origin: [0, 0], size, scale: 1, primary: true });
 const macDisplay = display("18446744073709551615", "Mac Built-in", [1512, 982]);
@@ -240,4 +245,48 @@ test("a rewritten unarranged card glides to its new height, and a refresh to the
     delete nodes.canvasStage.clientHeight;
     render();
   }
+});
+
+test("the Apply receipt names the computers the apply reached, after its links have closed", () => {
+  const pair = trio().slice(0, 2);
+  const applying = arranging({
+    ...connectedView,
+    members: pair,
+    sync: { state: "sending", message: "" },
+  }).sharing;
+  render({ sharing: applying });
+  const computer = {
+    fingerprint: pair[1].fingerprint,
+    name: "Windows Desk",
+    platform: "windows",
+    setup: { saved: true },
+  };
+  // Sharing has not started yet: the setup links are down and the other computer reads offline.
+  const closed = applySharingView(initialSharingState(), {
+    ...connectedView,
+    phase: "starting",
+    members: [pair[0], { ...pair[1], live: false }],
+  });
+  render({
+    arrange: { active: false },
+    sharing: { ...closed, syncApplied: true },
+    computers: { items: [computer] },
+    studio: { view: "canvas", rows: [], selection: { kind: "computer" }, canvasComputer: computer },
+  });
+  const toast = nodes.canvasStage.querySelector('[data-view="saved"] .canvas-toast');
+  assert.equal(toast?.dataset.shown, "true");
+  assert.match(toast.textContent, /Applied on both computers/);
+  render();
+});
+
+test("a pair that has not applied a layout yet can still save one", () => {
+  // Before the first Apply the view names only the other computer; Rust adds this one itself.
+  const peer = "b".repeat(64);
+  const fresh = initializeArrangement(
+    applySharingView(initialSharingState(), { ...connectedView, enabled: [peer] }),
+  );
+  render({ sharing: setArrangements(fresh, []), canvasMenu: { kind: "saved" } });
+  const input = pane.querySelector(".canvas-menu-save input");
+  assert.equal(input.disabled, false);
+  render();
 });

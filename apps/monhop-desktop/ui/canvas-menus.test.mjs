@@ -71,6 +71,7 @@ function menuOnPane() {
           canSave: true,
           tones: {},
           animate: false,
+          members: PAIR,
         }),
     });
   };
@@ -220,7 +221,7 @@ test("a menu opened by pointer leaves focus where the press put it", async () =>
 });
 
 function savedState(items, animate) {
-  return { items, busy: false, savable: true, canSave: true, tones: {}, animate };
+  return { items, busy: false, savable: true, canSave: true, tones: {}, animate, members: PAIR };
 }
 
 test("the last saved row closes in view while the note for an empty list fades in over it", () => {
@@ -352,8 +353,9 @@ test("saving is blocked by the list still loading, and the note says that instea
 test("Save replaces a listed name only when it reads Replace, and a row's overwrite always replaces", () => {
   const saved = [];
   const page = createSavedPage(() => ({ saveArrangement: (...args) => saved.push(args) }));
-  const desk = savedItem("Desk");
-  page.update(savedState([desk], false));
+  // The draft's set and the row's set differ here only to tell which one each control sends.
+  const desk = savedItem("Desk", PAIR);
+  page.update({ ...savedState([desk], false), members: TRIO });
   const input = page.element.querySelector("#arrangement-name");
   const save = page.element.querySelector('[data-focus-key="arrangement-save"]');
   const type = (value) => {
@@ -367,8 +369,29 @@ test("Save replaces a listed name only when it reads Replace, and a row's overwr
   save.click();
   page.element.querySelector(`[data-focus-key="${desk.key}-overwrite"]`).click();
   assert.deepEqual(saved, [
-    ["Desk", true],
-    ["Couch", false],
-    ["Desk", true],
+    ["Desk", true, TRIO],
+    ["Couch", false, TRIO],
+    ["Desk", true, PAIR],
   ]);
+});
+
+test("Save, Replace and overwrite stay off and send nothing while the draft's computers are unknown", () => {
+  const saved = [];
+  const page = createSavedPage(() => ({ saveArrangement: (...args) => saved.push(args) }));
+  const desk = savedItem("Desk");
+  page.update({ ...savedState([desk], false), members: null });
+  const input = page.element.querySelector("#arrangement-name");
+  const save = page.element.querySelector('[data-focus-key="arrangement-save"]');
+  const overwrite = page.element.querySelector(`[data-focus-key="${desk.key}-overwrite"]`);
+  const note = page.element.querySelector(".canvas-menu-note");
+  input.value = "Desk";
+  input.dispatchEvent(event("input"));
+  assert.equal(save.disabled, true);
+  assert.equal(overwrite.disabled, true);
+  assert.equal(note.hidden, false);
+  assert.equal(note.textContent, "Saving turns on once the saved arrangements have loaded.");
+  save.click();
+  input.dispatchEvent(event("keydown", { key: "Enter" }));
+  overwrite.click();
+  assert.deepEqual(saved, []);
 });

@@ -2564,12 +2564,17 @@ impl SharingController {
         name: &str,
         layout: LayoutRequest,
         replace: bool,
+        intended: &[String],
     ) -> Result<Vec<ArrangementView>, String> {
-        let (record, _) = self.connected_record(revision, layout)?;
+        let (record, draft) = self.connected_record(revision, layout)?;
+        // The window may leave this computer out of the set it showed; it is always a member.
+        let mut shown = intended.to_vec();
+        shown.push(draft.local.clone());
+        let _library = crate::arrangement_library::hold_library();
         let mut library = ArrangementLibrary::load(path).map_err(|_| ARRANGEMENTS_UNREADABLE)?;
         let members = record.member_keys();
         library
-            .save_named(name, record, replace)
+            .save_named(name, record, replace, &shown)
             .map_err(|error| error.message().to_owned())?;
         save_library(path, &library)?;
         Ok(library.views(&members, &self.known_displays()))
@@ -3683,6 +3688,7 @@ fn resolve_notice_on_commit(state: &mut State, key: &str) {
 /// fails the Apply behind it.
 fn remember_applied(setup_path: &Path, record: &GroupRecord, local: &str) {
     let path = setup_path.with_file_name(ARRANGEMENTS_FILE);
+    let _library = crate::arrangement_library::hold_library();
     let Ok(mut library) = ArrangementLibrary::load(&path) else {
         log::warn!("arrangements: the applied layout was not remembered; the library is damaged");
         return;
@@ -5623,6 +5629,106 @@ pub(crate) mod tests {
         drop(directory);
     }
 
+    /// The computers the window sends with a save, read from the native view as sharing-model's
+    /// shownPeers reads it: an applied record's members, else the computers the view lists.
+    fn window_members(view: &serde_json::Value) -> Vec<String> {
+        let members = view["members"]
+            .as_array()
+            .filter(|members| !members.is_empty());
+        let mut peers: Vec<String> = match members {
+            Some(members) => members
+                .iter()
+                .filter(|member| member["local"] != true)
+                .map(|member| member["fingerprint"].as_str().unwrap().to_ascii_lowercase())
+                .collect(),
+            None => view["peers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|peer| peer["fingerprint"].as_str().unwrap().to_ascii_lowercase())
+                .collect(),
+        };
+        assert!(!peers.is_empty());
+        assert!(
+            peers
+                .iter()
+                .all(|peer| peer.len() == 64 && peer.chars().all(|c| c.is_ascii_hexdigit()))
+        );
+        peers.sort();
+        peers
+    }
+
+    #[test]
+    fn a_pair_saves_with_the_members_its_view_shows_before_and_after_an_apply() {
+        let _test = lock(&crate::NATIVE_LIFECYCLE_TEST_LOCK);
+        let (directory, path) = sync_test_path();
+        let path = path.with_file_name(ARRANGEMENTS_FILE);
+        let controller = SharingController::default();
+        let saved = crate::sharing_preferences::tests::preferences();
+        let layout = saved.layout.clone();
+        connected_revision(&controller, 4);
+        live_fixture(&mut lock(&controller.state)).inspection =
+            Some(crate::sharing_preferences::tests::inspection(&saved));
+        // Before any apply the view names this computer nowhere; the window sends the peer alone.
+        let view = serde_json::to_value(controller.status()).unwrap();
+        assert!(view.get("localFingerprint").is_none());
+        assert_eq!(view["members"], serde_json::json!([]));
+        let shown = window_members(&view);
+        let listed = controller
+            .save_arrangement(&path, "4", "Desk", layout.clone(), false, &shown)
+            .unwrap();
+        // An Overwrite sends the row's own members, this computer included.
+        let row = listed[0].members.clone();
+        assert_eq!(row.len(), 2);
+        controller
+            .save_arrangement(&path, "4", "Desk", layout.clone(), true, &row)
+            .unwrap();
+        // Once a record is applied, the view lists both computers by the record's keys.
+        {
+            let mut state = lock(&controller.state);
+            state.local = Some(saved.local_fingerprint.clone());
+            state.held = Some(crate::sharing_preferences::tests::group(&saved));
+        }
+        let view = serde_json::to_value(controller.status()).unwrap();
+        assert_eq!(view["members"].as_array().unwrap().len(), 2);
+        assert_eq!(window_members(&view), shown);
+        controller
+            .save_arrangement(&path, "4", "Couch", layout, false, &window_members(&view))
+            .unwrap();
+        drop(directory);
+    }
+
+    #[test]
+    fn library_writers_take_turns_so_none_puts_back_an_older_copy() {
+        let (directory, path) = sync_test_path();
+        let saved = crate::sharing_preferences::tests::preferences();
+        let record = crate::sharing_preferences::tests::group(&saved);
+        let local = saved.local_fingerprint.to_ascii_lowercase();
+        let peer = saved.peer_fingerprint.to_ascii_lowercase();
+        let held = crate::arrangement_library::hold_library();
+        let (done, finished) = std::sync::mpsc::channel();
+        let writer = {
+            let path = path.clone();
+            std::thread::spawn(move || {
+                remember_applied(&path, &record, &local);
+                done.send(()).unwrap();
+            })
+        };
+        // The automatic memory waits while a named save or forget holds the library.
+        assert!(finished.recv_timeout(Duration::from_millis(200)).is_err());
+        drop(held);
+        finished.recv_timeout(Duration::from_secs(5)).unwrap();
+        writer.join().unwrap();
+        let library = ArrangementLibrary::load(&path.with_file_name(ARRANGEMENTS_FILE)).unwrap();
+        assert_eq!(
+            library
+                .views_for(&peer, &crate::group_record::KnownDisplays::default())
+                .len(),
+            1
+        );
+        drop(directory);
+    }
+
     #[test]
     // Forgetting moved to the per-computer command, which needs no connection; see lifecycle.
     fn named_arrangements_save_replace_and_list_for_the_connected_pair() {
@@ -5634,15 +5740,19 @@ pub(crate) mod tests {
         let saved = crate::sharing_preferences::tests::preferences();
         let inspected = crate::sharing_preferences::tests::inspection(&saved);
         let mut layout = saved.layout.clone();
+        let shown = vec![
+            saved.local_fingerprint.to_ascii_lowercase(),
+            saved.peer_fingerprint.to_ascii_lowercase(),
+        ];
         connected_revision(&controller, 4);
         live_fixture(&mut lock(&controller.state)).inspection = Some(inspected);
         assert!(
             controller
-                .save_arrangement(&path, "3", "Desk", layout.clone(), false)
+                .save_arrangement(&path, "3", "Desk", layout.clone(), false, &shown)
                 .is_err()
         );
         let listed = controller
-            .save_arrangement(&path, "4", " Desk ", layout.clone(), false)
+            .save_arrangement(&path, "4", " Desk ", layout.clone(), false, &shown)
             .unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!((listed[0].name.as_str(), listed[0].crossings), ("Desk", 1));
@@ -5662,10 +5772,18 @@ pub(crate) mod tests {
             ],
             hidden: vec![],
         });
+        // A save for other computers than the window showed is refused, even with Replace.
+        assert_eq!(
+            controller
+                .save_arrangement(&path, "4", "Desk", layout.clone(), true, &shown[..1])
+                .err()
+                .as_deref(),
+            Some(crate::arrangement_library::LibraryError::OtherComputers.message())
+        );
         // Saving over a name needs Replace, and a refused save changes nothing.
         assert_eq!(
             controller
-                .save_arrangement(&path, "4", "Desk", layout.clone(), false)
+                .save_arrangement(&path, "4", "Desk", layout.clone(), false, &shown)
                 .err()
                 .as_deref(),
             Some(crate::arrangement_library::LibraryError::Exists.message())
@@ -5675,12 +5793,12 @@ pub(crate) mod tests {
             Some(&layout)
         );
         let replaced = controller
-            .save_arrangement(&path, "4", "Desk", layout.clone(), true)
+            .save_arrangement(&path, "4", "Desk", layout.clone(), true, &shown)
             .unwrap();
         assert_eq!(replaced.len(), 1);
         assert_eq!(replaced[0].layout.as_ref(), Some(&layout));
         controller
-            .save_arrangement(&path, "4", "Couch", layout.clone(), false)
+            .save_arrangement(&path, "4", "Couch", layout.clone(), false, &shown)
             .unwrap();
         let listed = controller.arrangements(&path).unwrap();
         assert_eq!(listed.len(), 2);

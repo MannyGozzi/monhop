@@ -196,6 +196,11 @@ export function startsAttempt(command) {
   return ATTEMPT_STARTS.has(command);
 }
 
+// Waits until `pending` names no run in flight, counting runs that start as earlier ones end.
+export async function settledRuns(pending) {
+  for (let run = pending(); run; run = pending()) await run;
+}
+
 // Once a command settles: a start the user walked away from is cancelled, by the command it was
 // owed to, and anything that may still run is read again, even after a rejected command.
 export function settlePairingCommand({ generation, cancelOwedBy, state }) {

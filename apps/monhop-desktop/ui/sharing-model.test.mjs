@@ -23,6 +23,7 @@ import {
   savedListRead,
   savedListStale,
   settleSavedList,
+  arrangedPeers,
   arrangementByName,
   arrangementsListed,
   arrangementsFor,
@@ -60,6 +61,8 @@ import {
   storedLayoutTiles,
   settlePending,
   validateLayout,
+  shownPeers,
+  linkedMembers,
 } from "./sharing-model.mjs";
 
 const localId = "18446744073709551615";
@@ -1678,4 +1681,80 @@ test("a first group of three, with no saved record yet, reaches the editor from 
   assert.equal(state.view.recognized, true);
   assert.deepEqual(groupFromView(state.view).order.slice(1), [peerFingerprint, thirdFingerprint]);
   assert.equal(arrangementForSharing(state).connected, true);
+});
+
+test("switching off an offline computer changes the editor's set, so the trio's list stops answering", () => {
+  const [mac, pc, nas] = ["a", "b", "c"].map((c) => c.repeat(64));
+  // PC connected, NAS switched on but offline: Rust saves for all three.
+  const trio = place(
+    initializeArrangement(connected({ peerFingerprint: pc, enabled: [nas, pc] })),
+    [1512, 300],
+  );
+  assert.deepEqual(arrangedPeers(trio.view), [pc, nas]);
+  const native = layoutForSave(trio);
+  const listed = setArrangements(trio, [
+    { name: "Desk", crossings: 1, layout: native, members: [mac, pc, nas] },
+    { name: "Desk", crossings: 1, layout: native, members: [mac, pc] },
+  ]);
+  assert.deepEqual(
+    listed.arrangements.map((entry) => entry.members.length),
+    [3],
+  );
+  assert.equal(canSaveArrangement(listed, "Desk"), true);
+  // NAS switched off at the same revision: nothing listed for the trio may be saved over.
+  const pair = applySharingView(listed, { ...connectedView, peerFingerprint: pc, enabled: [pc] });
+  assert.equal(pair.view.revision, listed.view.revision);
+  assert.equal(arrangementsListed(pair), false);
+  assert.equal(canSaveArrangement(pair, "Desk"), false);
+});
+
+test("a computer leaving at the same revision rebuilds a draft that no longer fits", () => {
+  const trioView = { ...connectedView, members: threeMembers() };
+  const trio = initializeArrangement(applySharingView(initialSharingState(), trioView));
+  assert.ok(layoutForSave(trio));
+  const pairView = { ...connectedView, members: threeMembers().slice(0, 2) };
+  const pair = initializeArrangement(applySharingView(trio, pairView));
+  assert.equal(pair.view.revision, trio.view.revision);
+  assert.ok(layoutForSave(pair), "the pair can be saved and applied again");
+  assert.equal(canApplySetup(pair), true);
+});
+
+// One member as Rust's view lists it.
+const viewMember = (fingerprint, local, displays) => ({
+  fingerprint,
+  local,
+  platform: local ? "macos" : "windows",
+  displays,
+  live: true,
+  recordRevision: 4,
+});
+
+test("a pair's native view names the computer to save with, before and after a record is applied", () => {
+  const [mac, pc] = ["a", "b"].map((c) => c.repeat(64));
+  // Rust's view names this computer only through an applied record's members, never on its own.
+  const before = {
+    ...connectedView,
+    peerFingerprint: pc,
+    enabled: [pc],
+    peers: [
+      {
+        fingerprint: pc,
+        platform: "windows",
+        phase: "connected",
+        displays: connectedView.peerDisplays,
+      },
+    ],
+    members: [],
+  };
+  assert.deepEqual(linkedMembers(before), [null, pc]);
+  assert.deepEqual(shownPeers(before), [pc]);
+  const after = {
+    ...before,
+    members: [
+      viewMember(mac, true, connectedView.localDisplays),
+      viewMember(pc, false, connectedView.peerDisplays),
+    ],
+  };
+  assert.deepEqual(shownPeers(after), [pc]);
+  assert.deepEqual(arrangedPeers({ ...after, enabled: [] }), [pc]);
 });

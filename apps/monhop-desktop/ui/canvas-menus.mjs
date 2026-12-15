@@ -592,6 +592,7 @@ export function createSavedPage(actions) {
   let busy = false;
   let names = new Set();
   let replacing = null;
+  let draftMembers = null;
   syncSave();
 
   input.addEventListener("input", syncSave);
@@ -617,15 +618,16 @@ export function createSavedPage(actions) {
 
   function submit() {
     const name = normalizeArrangementName(input.value);
-    if (!name || save.disabled) {
+    if (!name || save.disabled || !draftMembers) {
       input.focus({ preventScroll: true });
       return;
     }
-    // A listed name is replaced only when asked for, which the button says as Replace.
+    // A listed name is replaced only when asked for, which the button says as Replace. The draft's
+    // computers go along, so a save meant for one set never lands on another.
     const replace = names.has(name);
     input.value = "";
     syncSave();
-    void actions().saveArrangement(name, replace);
+    void actions().saveArrangement(name, replace, draftMembers);
   }
 
   // A Delete waits for its second press under the entry's whole identity, its set of computers
@@ -679,7 +681,8 @@ export function createSavedPage(actions) {
       actions().closeCanvasMenu();
     });
     overwrite.addEventListener("click", () => {
-      if (row.item?.overwritable) void actions().saveArrangement(row.item.name, true);
+      if (canOverwrite(row.item))
+        void actions().saveArrangement(row.item.name, true, row.item.entry.members);
     });
     remove.addEventListener("click", () => {
       if (!row.item || busy) return;
@@ -717,6 +720,11 @@ export function createSavedPage(actions) {
     if (on && motion) reveal(empty, { hidden: 0, opacity: 0 }, SHOWN);
   }
 
+  // Overwriting names both sets, the draft's and the row's, so it waits until both are known.
+  function canOverwrite(item) {
+    return Boolean(item?.overwritable && draftMembers && item.entry.members);
+  }
+
   function updateRow(row, item) {
     row.item = item;
     setText(row.name, item.name);
@@ -736,7 +744,7 @@ export function createSavedPage(actions) {
     row.main.disabled = !item.loadable;
     row.main.dataset.focusKey = `${item.key}-load`;
     row.main.setAttribute("aria-label", `Load ${item.name}`);
-    row.overwrite.disabled = !item.overwritable;
+    row.overwrite.disabled = !canOverwrite(item);
     row.overwrite.dataset.focusKey = `${item.key}-overwrite`;
     row.overwrite.setAttribute("aria-label", `Overwrite ${item.name} with the arrangement shown`);
     row.overwrite.title = "Overwrite with the arrangement shown";
@@ -758,17 +766,19 @@ export function createSavedPage(actions) {
           ? { top: empty.offsetTop, left: empty.offsetLeft, width: empty.offsetWidth }
           : null;
       busy = next.busy;
-      savable = next.savable;
+      draftMembers = next.members ?? null;
+      // A save names its set of computers, so none is offered until the draft's are known.
+      savable = next.savable && Boolean(draftMembers);
       tones = next.tones;
       names = new Set(next.items.map((item) => item.name));
       syncSave();
       input.disabled = !savable;
       setText(count, next.items.length ? String(next.items.length) : "");
       // The hint only says what blocks saving: the list still loading, or displays that do not touch.
-      note.hidden = next.busy || next.canSave;
+      note.hidden = next.busy || (next.canSave && Boolean(draftMembers));
       setText(
         note,
-        next.listed === false
+        next.listed === false || !draftMembers
           ? "Saving turns on once the saved arrangements have loaded."
           : "Arrange the displays so they touch, then save them under a name.",
       );

@@ -5,6 +5,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     io,
     path::Path,
+    sync::{Mutex, MutexGuard, PoisonError},
 };
 
 use monhop_core::Platform;
@@ -18,6 +19,16 @@ use crate::sharing_preferences::{
 };
 
 pub const MAX_ARRANGEMENTS: usize = 32;
+
+static LIBRARY_WRITES: Mutex<()> = Mutex::new(());
+
+/// Held across one load, change and write of the library file, by named saves, forgets and the
+/// automatic memory alike, so no writer puts back a copy it read before another one wrote.
+pub(crate) fn hold_library() -> MutexGuard<'static, ()> {
+    LIBRARY_WRITES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
 pub const MAX_NAME_CHARS: usize = 64;
 const LIBRARY_VERSION: u8 = 3;
 /// The library before groups: one pairwise setup per entry, read only to migrate it.
@@ -96,6 +107,7 @@ pub enum LibraryError {
     Full,
     Unknown,
     Exists,
+    OtherComputers,
 }
 
 impl LibraryError {
@@ -108,6 +120,9 @@ impl LibraryError {
             Self::Unknown => "That arrangement is no longer saved.",
             Self::Exists => {
                 "An arrangement with that name already exists. Choose Replace to overwrite it."
+            }
+            Self::OtherComputers => {
+                "The computers in this arrangement changed. Check the list, then try again."
             }
         }
     }
@@ -206,13 +221,19 @@ impl ArrangementLibrary {
 
     /// The user's Save: an existing name for the same computers is replaced only when the user
     /// chose Replace, so a list that was stale or missing can never overwrite one unseen.
+    /// `intended` is the set of computers the window showed for it; a record made for any other
+    /// set is refused, so a list that fell out of step can never save over another group's entry.
     pub fn save_named(
         &mut self,
         name: &str,
         record: GroupRecord,
         replace: bool,
+        intended: &[String],
     ) -> Result<(), LibraryError> {
         let normalized = normalize_name(name).ok_or(LibraryError::InvalidName)?;
+        if member_set(intended) != record.member_keys() {
+            return Err(LibraryError::OtherComputers);
+        }
         if !replace && self.position(&normalized, &record.member_keys()).is_some() {
             return Err(LibraryError::Exists);
         }
@@ -660,20 +681,35 @@ mod tests {
     #[test]
     fn a_save_replaces_an_existing_name_only_when_asked_to() {
         let mut library = ArrangementLibrary::default();
+        let shown = |record: &GroupRecord| record.member_keys();
+        let desk = group(&preferences());
         library
-            .save_named("Desk", group(&preferences()), false)
+            .save_named("Desk", desk.clone(), false, &shown(&desk))
             .unwrap();
         let replaced = group(&one_way(&preferences()));
         assert_eq!(
-            library.save_named(" Desk ", replaced.clone(), false),
+            library.save_named(" Desk ", replaced.clone(), false, &shown(&replaced)),
             Err(LibraryError::Exists)
         );
         assert_ne!(library.arrangements[0].record, replaced);
         // The same name for another set of computers is free.
+        let other = group(&preferences_for_peer('C'));
         library
-            .save_named("Desk", group(&preferences_for_peer('C')), false)
+            .save_named("Desk", other.clone(), false, &shown(&other))
             .unwrap();
-        library.save_named("Desk", replaced.clone(), true).unwrap();
+        // A record for other computers than the window showed changes nothing, even with Replace.
+        assert_eq!(
+            library.save_named("Desk", replaced.clone(), true, &shown(&other)),
+            Err(LibraryError::OtherComputers)
+        );
+        assert_ne!(library.arrangements[0].record, replaced);
+        let upper: Vec<String> = shown(&replaced)
+            .iter()
+            .map(|key| key.to_ascii_uppercase())
+            .collect();
+        library
+            .save_named("Desk", replaced.clone(), true, &upper)
+            .unwrap();
         assert_eq!(library.arrangements.len(), 2);
         assert_eq!(library.arrangements[0].record, replaced);
     }

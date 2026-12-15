@@ -31,6 +31,7 @@ import {
   pairingStep,
   platformLabel,
   settlePairingCommand,
+  settledRuns,
   openAnswered,
   withPairingNetwork,
 } from "./pairing-model.mjs";
@@ -196,7 +197,13 @@ import {
   setLabel,
   turnGlyph,
 } from "./dom.mjs";
-import { canCheck, canInstall, normalizeUpdatesView, withSharingActive } from "./updates-model.mjs";
+import {
+  canCheck,
+  canInstall,
+  isNewerRead,
+  normalizeUpdatesView,
+  withSharingActive,
+} from "./updates-model.mjs";
 import { normalizeAutostartView } from "./autostart-model.mjs";
 import { islandContext, normalizeIslandView } from "./island-model.mjs";
 import {
@@ -229,6 +236,9 @@ let pairing = initialPairingState();
 let pairingGeneration = 0;
 let pairingPending = false;
 let pairingOperation = null;
+// The pairing command and the snapshot in flight, so a step that needs them settled can wait.
+let pairingRun = null;
+let snapshotRun = null;
 let pairingPollingAllowed = false;
 let pairingPollTimer = null;
 let pairingPollFailures = 0;
@@ -1598,8 +1608,25 @@ async function requestAutomaticSnapshot(trigger) {
   await takeSnapshot({ automatic: true, trigger });
 }
 
-async function takeSnapshot({ automatic, trigger }) {
-  if (!core?.invoke || snapshotCheck.pending || controlsBusy()) return;
+function takeSnapshot(options) {
+  if (!core?.invoke || snapshotCheck.pending || controlsBusy()) return snapshotRun;
+  return tracked(runSnapshot(options), (run) => {
+    snapshotRun = run;
+  });
+}
+
+// Keeps `run` reachable through `hold` until it settles, unless a newer run replaced it.
+function tracked(run, hold) {
+  hold(run);
+  const release = () => {
+    if (snapshotRun === run) snapshotRun = null;
+    if (pairingRun === run) pairingRun = null;
+  };
+  void run.then(release, release);
+  return run;
+}
+
+async function runSnapshot({ automatic, trigger }) {
   snapshotCheck = {
     pending: true,
     automaticFailed: automatic ? snapshotCheck.automaticFailed : false,
@@ -1784,9 +1811,11 @@ function beginPairing() {
 }
 
 // Show a code or Enter a code from This Mac's inspector, which first selects the New computer row.
+// The entry's snapshot and any pairing open it leads to settle first, so Show answers for them.
 async function startPairing(mode) {
   const opening = select("new");
   if (opening) await opening;
+  await settledRuns(() => snapshotRun ?? pairingRun);
   if (currentSelection().kind !== "new") return;
   if (mode === "show") await showPairingCode();
   else choosePairingMode("enter");
@@ -1867,7 +1896,13 @@ async function cancelPairing() {
   await invokePairing("pairing_cancel");
 }
 
-async function invokePairing(command, payload, onSettled) {
+function invokePairing(command, payload, onSettled) {
+  return tracked(runPairing(command, payload, onSettled), (run) => {
+    pairingRun = run;
+  });
+}
+
+async function runPairing(command, payload, onSettled) {
   if (!core?.invoke) {
     pairing = pairingFailure(pairing, "Open MonHop to pair computers. The browser preview cannot.");
     render();
@@ -2441,6 +2476,7 @@ function setKeyboardSwitch(enabled) {
 // ---------- updates ----------
 
 function setUpdates(value, askedAt = ++readSequence) {
+  if (!isNewerRead(askedAt, updatesReadAt)) return;
   updates = normalizeUpdatesView(value);
   updatesReadAt = askedAt;
 }
@@ -2789,12 +2825,14 @@ function retrySavedList() {
 }
 
 // `replace` is the user's own Replace; without it, Rust refuses a name that already exists.
-async function saveArrangement(name, replace = false) {
+// `members` is the set of computers the row or draft showed; Rust refuses a save for any other.
+async function saveArrangement(name, replace, members) {
   const layout = layoutForSave(sharing);
   if (!core?.invoke || !layout || controlsBusy() || !canSaveArrangement(sharing, name)) return;
+  if (!Array.isArray(members) || !members.length) return;
   await runArrangementCommand(
     "sharing_arrangement_save",
-    { revision: sharing.view.revision, name, layout, replace: replace === true },
+    { revision: sharing.view.revision, name, layout, replace: replace === true, members },
     (list) => list,
   );
 }
@@ -2804,13 +2842,13 @@ async function deleteArrangement(name, rowMembers) {
   const entry = arrangementsListed(sharing) ? arrangementByName(sharing, name, rowMembers) : null;
   const paired = computers.items.map((item) => item.fingerprint);
   const fingerprint = forgetThrough(entry, paired, activeFingerprint());
-  if (!core?.invoke || !fingerprint || controlsBusy() || !entry) return;
-  const members = entry.members;
+  const members = entry?.members;
+  if (!core?.invoke || !fingerprint || controlsBusy() || !members?.length) return;
   // Forget answers with every arrangement made with that computer, across all of its sets.
   await runArrangementCommand(
     "sharing_arrangement_forget",
-    { fingerprint, name: entry.name, ...(members ? { members } : {}) },
-    (list) => (members ? arrangementsFor(list, members) : list),
+    { fingerprint, name: entry.name, members },
+    (list) => arrangementsFor(list, members),
   );
 }
 
@@ -2905,12 +2943,7 @@ async function forgetComputerArrangement(fingerprint, name, members = null) {
     return;
   await readArrangementsFor(
     fingerprint,
-    () =>
-      core.invoke("sharing_arrangement_forget", {
-        fingerprint,
-        name,
-        ...(members ? { members } : {}),
-      }),
+    () => core.invoke("sharing_arrangement_forget", { fingerprint, name, members: members ?? [] }),
     { edited: true },
   );
 }
