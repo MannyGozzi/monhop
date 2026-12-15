@@ -17,7 +17,7 @@ monhop-platform-windows = { path = "../../crates/monhop-platform-windows", versi
 log = "=0.4.34"
 png = "=0.18.1"
 serde = { version = "=1.0.229", features = ["derive"] }
-serde_json = { version = "=1.0.151", features = ["float_roundtrip"] }
+serde_json = { version = "=1.0.157", features = ["float_roundtrip"] }
 tauri = { version = "=2.11.5", default-features = false, features = ["wry", "compression", "common-controls-v6", "custom-protocol", "tray-icon", "macos-private-api"] }
 # Without "zip": MonHop ships NSIS installers and macOS tarballs, never zipped updates.
 tauri-plugin-updater = { version = "=2.11.0", default-features = false, features = ["rustls-tls", "system-proxy"] }

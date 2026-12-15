@@ -3990,9 +3990,9 @@
     {
       "type": "library",
       "name": "serde_json",
-      "version": "1.0.151",
-      "bom-ref": "serde_json@1.0.151",
-      "purl": "pkg:cargo/serde_json@1.0.151",
+      "version": "1.0.157",
+      "bom-ref": "serde_json@1.0.157",
+      "purl": "pkg:cargo/serde_json@1.0.157",
       "licenses": [
         {
           "expression": "MIT OR Apache-2.0"
@@ -6612,7 +6612,7 @@
         "cargo-platform@0.1.9",
         "semver@1.0.28",
         "serde@1.0.229",
-        "serde_json@1.0.151",
+        "serde_json@1.0.157",
         "thiserror@2.0.20"
       ]
     },
@@ -7787,7 +7787,7 @@
       "dependsOn": [
         "jsonptr@0.6.3",
         "serde@1.0.229",
-        "serde_json@1.0.151",
+        "serde_json@1.0.157",
         "thiserror@1.0.69"
       ]
     },
@@ -7795,7 +7795,7 @@
       "ref": "jsonptr@0.6.3",
       "dependsOn": [
         "serde@1.0.229",
-        "serde_json@1.0.151"
+        "serde_json@1.0.157"
       ]
     },
     {
@@ -7948,7 +7948,7 @@
         "png@0.18.1",
         "quinn@0.11.11",
         "serde@1.0.229",
-        "serde_json@1.0.151",
+        "serde_json@1.0.157",
         "tauri-build@2.6.3",
         "tauri-plugin-updater@2.11.0",
         "tauri@2.11.5",
@@ -8646,7 +8646,7 @@
         "rustls-platform-verifier@0.7.0",
         "rustls@0.23.46",
         "serde@1.0.229",
-        "serde_json@1.0.151",
+        "serde_json@1.0.157",
         "sync_wrapper@1.0.2",
         "tokio-rustls@0.26.5",
         "tokio-util@0.7.19",
@@ -8778,7 +8778,7 @@
         "indexmap@1.9.3",
         "schemars_derive@0.8.22",
         "serde@1.0.229",
-        "serde_json@1.0.151",
+        "serde_json@1.0.157",
         "url@2.5.9",
         "uuid@1.26.1"
       ]
@@ -8789,7 +8789,7 @@
         "dyn-clone@1.0.20",
         "ref-cast@1.0.27",
         "serde@1.0.229",
-        "serde_json@1.0.151"
+        "serde_json@1.0.157"
       ]
     },
     {
@@ -8798,7 +8798,7 @@
         "dyn-clone@1.0.20",
         "ref-cast@1.0.27",
         "serde@1.0.229",
-        "serde_json@1.0.151"
+        "serde_json@1.0.157"
       ]
     },
     {
@@ -8893,7 +8893,7 @@
       ]
     },
     {
-      "ref": "serde_json@1.0.151",
+      "ref": "serde_json@1.0.157",
       "dependsOn": [
         "itoa@1.0.18",
         "memchr@2.8.3",
@@ -8935,7 +8935,7 @@
         "schemars@0.9.0",
         "schemars@1.2.2",
         "serde_core@1.0.229",
-        "serde_json@1.0.151",
+        "serde_json@1.0.157",
         "serde_with_macros@3.23.0",
         "time@0.3.55"
       ]
@@ -8961,7 +8961,7 @@
       "ref": "serialize-to-javascript@0.1.2",
       "dependsOn": [
         "serde@1.0.229",
-        "serde_json@1.0.151",
+        "serde_json@1.0.157",
         "serialize-to-javascript-impl@0.1.2"
       ]
     },
@@ -9108,7 +9108,7 @@
       "dependsOn": [
         "base64@0.21.7",
         "serde@1.0.229",
-        "serde_json@1.0.151"
+        "serde_json@1.0.157"
       ]
     },
     {
@@ -9239,7 +9239,7 @@
         "schemars@0.8.22",
         "semver@1.0.28",
         "serde@1.0.229",
-        "serde_json@1.0.151",
+        "serde_json@1.0.157",
         "tauri-utils@2.9.3",
         "tauri-winres@0.3.6",
         "walkdir@2.5.0"
@@ -9258,7 +9258,7 @@
         "quote@1.0.47",
         "semver@1.0.28",
         "serde@1.0.229",
-        "serde_json@1.0.151",
+        "serde_json@1.0.157",
         "sha2@0.10.9",
         "syn@2.0.119",
         "tauri-utils@2.9.3",
@@ -9297,7 +9297,7 @@
         "rustls@0.23.46",
         "semver@1.0.28",
         "serde@1.0.229",
-        "serde_json@1.0.151",
+        "serde_json@1.0.157",
         "tar@0.4.46",
         "tauri-plugin@2.6.3",
         "tauri@2.11.5",
@@ -9317,7 +9317,7 @@
         "plist@1.10.1",
         "schemars@0.8.22",
         "serde@1.0.229",
-        "serde_json@1.0.151",
+        "serde_json@1.0.157",
         "tauri-utils@2.9.3",
         "walkdir@2.5.0"
       ]
@@ -9358,7 +9358,7 @@
         "objc2@0.6.4",
         "raw-window-handle@0.6.2",
         "serde@1.0.229",
-        "serde_json@1.0.151",
+        "serde_json@1.0.157",
         "tauri-utils@2.9.3",
         "thiserror@2.0.20",
         "url@2.5.9",
@@ -9391,7 +9391,7 @@
         "semver@1.0.28",
         "serde-untagged@0.1.9",
         "serde@1.0.229",
-        "serde_json@1.0.151",
+        "serde_json@1.0.157",
         "serde_with@3.23.0",
         "swift-rs@1.0.8",
         "thiserror@2.0.20",
@@ -9439,7 +9439,7 @@
         "raw-window-handle@0.6.2",
         "reqwest@0.13.5",
         "serde@1.0.229",
-        "serde_json@1.0.151",
+        "serde_json@1.0.157",
         "serde_repr@0.1.21",
         "serialize-to-javascript@0.1.2",
         "swift-rs@1.0.8",

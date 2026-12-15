@@ -1,0 +1,4 @@
+[advisories]
+# curve25519-dalek 4.1.3 (through spake2) compiles its AVX-512 backend only on a nightly rustc;
+# rust-toolchain.toml pins stable, and no stable spake2 moves off 4.x yet. Mirrors deny.toml.
+ignore = ["RUSTSEC-2026-0620"]

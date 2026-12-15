@@ -140,7 +140,7 @@ semver v1.0.28 MIT OR Apache-2.0
 serde v1.0.229 MIT OR Apache-2.0
 serde-untagged v0.1.9 MIT OR Apache-2.0
 serde_core v1.0.229 MIT OR Apache-2.0
-serde_json v1.0.151 MIT OR Apache-2.0
+serde_json v1.0.157 MIT OR Apache-2.0
 serde_spanned v1.1.1 MIT OR Apache-2.0
 serde_with v3.23.0 MIT OR Apache-2.0
 serialize-to-javascript v0.1.2 MIT OR Apache-2.0
