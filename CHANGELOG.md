@@ -4,6 +4,8 @@ All notable changes to MonHop are recorded here. The format follows Keep a Chang
 
 ## [Unreleased]
 
+## [0.2.25] - 2026-12-15
+
 ### Changed
 
 - Crossing to the other computer takes a shorter push. Pushing the pointer against a shared edge now crosses after 150 units of movement instead of 250, about 40 percent less. Pushes that used to stop just short now cross, and a light bump against the edge still stays on the same screen. The computer whose mouse or trackpad you use needs this version.
@@ -461,7 +463,8 @@ Use one keyboard and mouse across Mac and Windows. Pair once, then switch comput
 - Apple notarization and Windows publisher signing are not configured. Your operating system may block or warn about installation.
 - macOS permissions may need approval again after an update.
 
-[Unreleased]: https://github.com/MannyGozzi/monhop/compare/v0.2.24...HEAD
+[Unreleased]: https://github.com/MannyGozzi/monhop/compare/v0.2.25...HEAD
+[0.2.25]: https://github.com/MannyGozzi/monhop/releases/tag/v0.2.25
 [0.2.24]: https://github.com/MannyGozzi/monhop/releases/tag/v0.2.24
 [0.2.23]: https://github.com/MannyGozzi/monhop/releases/tag/v0.2.23
 [0.2.22]: https://github.com/MannyGozzi/monhop/releases/tag/v0.2.22

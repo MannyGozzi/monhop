@@ -7,7 +7,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-monhop-core = { path = "../monhop-core", version = "=0.2.24" }
+monhop-core = { path = "../monhop-core", version = "=0.2.25" }
 
 [lints]
 workspace = true
