@@ -4034,14 +4034,14 @@ fn a_push_logs_why_it_ended_in_real_record_order_and_never_crossed_against_a_wal
     assert!(!mac_event(
         &mut mac,
         &mut cursor,
-        Point::new(-150.0, 0.0),
+        Point::new(-90.0, 0.0),
         ms(8)
     ));
     for t in (16..=104).step_by(8) {
         assert!(!mac_event(
             &mut mac,
             &mut cursor,
-            Point::new(-8.0, 0.0),
+            Point::new(-4.8, 0.0),
             ms(t)
         ));
     }
@@ -4406,16 +4406,16 @@ fn a_windows_flick_crosses_on_the_report_that_carries_it_the_full_distance() {
 #[test]
 fn a_mac_trackpad_flick_crosses_on_the_record_that_carries_it_the_full_distance() {
     // Trackpad records every 8 to 16 ms, slowing as the finger stops. The first reaches the edge
-    // from 90 points in, its whole delta already pushing.
+    // from 54 points in, its whole delta already pushing.
     for interval in [8, 12, 16] {
         for (deltas, crossing) in [
-            ([-150.0, -120.0, -100.0, -80.0, -50.0], Some(2)),
-            ([-100.0, -60.0, -40.0, -50.0, -10.0], Some(4)),
-            ([-100.0, -60.0, -40.0, -20.0, -10.0], None),
+            ([-90.0, -72.0, -60.0, -48.0, -30.0], Some(2)),
+            ([-60.0, -36.0, -24.0, -30.0, -6.0], Some(4)),
+            ([-60.0, -36.0, -24.0, -12.0, -6.0], None),
         ] {
             let mut source = mac_source_controller();
-            move_to(&mut source, Point::new(90.0, 50.0), ms(0));
-            let mut cursor = OsCursor::on_square(Point::new(90.0, 50.0));
+            move_to(&mut source, Point::new(54.0, 50.0), ms(0));
+            let mut cursor = OsCursor::on_square(Point::new(54.0, 50.0));
             let crossed = (1..).zip(deltas).find_map(|(record, dx)| {
                 mac_event(
                     &mut source,
@@ -4951,14 +4951,14 @@ fn a_push_crosses_only_once_it_reaches_the_full_distance() {
 #[test]
 fn a_quick_flick_that_carries_the_full_distance_crosses() {
     // From rest on the linked edge, 30 counts every 10 ms for 100 ms: 300 in all, reaching the
-    // full distance on the ninth record.
+    // full distance on the fifth record.
     let mut source = source();
     move_to(&mut source, Point::new(50.0, 50.0), ms(0));
     move_to(&mut source, Point::new(99.0, 50.0), ms(1));
     let crossed = (1..=10).find(|record| {
         sends_activation(&move_horizontally(&mut source, 30.0, ms(1 + 10 * record)))
     });
-    assert_eq!(crossed, Some(9));
+    assert_eq!(crossed, Some(5));
 }
 
 #[test]
@@ -5051,7 +5051,7 @@ fn controlling_across_scales(
 fn a_push_home_counts_the_controlling_mouses_own_travel_on_any_display_scale() {
     // Relative motion reaches the source in the controlling mouse's own units, whatever the
     // controlled display's scale and however far each unit moves there. The push home takes the
-    // same hand travel either way: the 13th record of 20.
+    // same hand travel either way: the 8th record of 20.
     let home_on = |source: &mut SourceController, home: Point, gain: f64| {
         let onto = |units: f64| NormalizedInput::RelativeMotion {
             delta: scaled(home, units),
@@ -5083,7 +5083,7 @@ fn a_push_home_counts_the_controlling_mouses_own_travel_on_any_display_scale() {
             );
             assert_eq!(windows.motion_target().unwrap().per_logical_unit(), 1.0);
             let crossed = home_on(&mut windows, Point::new(-1.0, 0.0), gain);
-            assert_eq!(crossed, Some(13), "Mac at {mac_scale}x, {gain} a count");
+            assert_eq!(crossed, Some(8), "Mac at {mac_scale}x, {gain} a count");
         }
     }
     for windows_scale in [1.0, 1.5] {
@@ -5093,27 +5093,27 @@ fn a_push_home_counts_the_controlling_mouses_own_travel_on_any_display_scale() {
         let per_unit = mac.motion_target().unwrap().per_logical_unit();
         assert_eq!(per_unit, windows_scale);
         let crossed = home_on(&mut mac, Point::new(1.0, 0.0), 1.0);
-        assert_eq!(crossed, Some(13), "Windows at {windows_scale}x");
+        assert_eq!(crossed, Some(8), "Windows at {windows_scale}x");
     }
 }
 
 #[test]
 fn the_record_that_carries_the_push_past_the_full_distance_crosses_and_enters_that_far_in() {
-    // 200 in, then one record of 120: that record crosses, and the 70 past the full distance
+    // 120 in, then one record of 72: that record crosses, and the 42 past the full distance
     // carries on past the entry as that record moves on the other computer: a DIP is a Mac
     // point at any Mac scale, and a Mac point is a Windows display's scale in pixels.
-    for (mac_scale, gain, entry_x) in [(1.0, 1.0, 71.0), (2.0, 1.0, 71.0), (2.0, 0.5, 36.0)] {
+    for (mac_scale, gain, entry_x) in [(1.0, 1.0, 43.0), (2.0, 1.0, 43.0), (2.0, 0.5, 22.0)] {
         let mut windows = scaled_source(scaled_pair(1.0, mac_scale), 1, Point::new(399.0, 50.0));
         let counts = |dx: f64| NormalizedInput::RelativeMotion {
             delta: Point::new(dx, 0.0),
             gain,
         };
         assert!(
-            capture_on_route(&mut windows, counts(200.0), ms(1))
+            capture_on_route(&mut windows, counts(120.0), ms(1))
                 .effects
                 .is_empty()
         );
-        let crossing = capture_on_route(&mut windows, counts(120.0), ms(2));
+        let crossing = capture_on_route(&mut windows, counts(72.0), ms(2));
         let entered = activation(&crossing);
         assert_eq!(
             entered,
@@ -5121,14 +5121,14 @@ fn the_record_that_carries_the_push_past_the_full_distance_crosses_and_enters_th
             "Mac at {mac_scale}x, {gain} a count"
         );
     }
-    for (windows_scale, entry_x) in [(1.0, 329.0), (1.5, 294.0)] {
+    for (windows_scale, entry_x) in [(1.0, 357.0), (1.5, 336.0)] {
         let mut mac = scaled_source(scaled_pair(windows_scale, 1.0), 2, Point::new(0.0, 50.0));
         assert!(
-            move_horizontally(&mut mac, -200.0, ms(1))
+            move_horizontally(&mut mac, -120.0, ms(1))
                 .effects
                 .is_empty()
         );
-        let crossing = move_horizontally(&mut mac, -120.0, ms(2));
+        let crossing = move_horizontally(&mut mac, -72.0, ms(2));
         let entered = activation(&crossing);
         assert_eq!(
             entered,
@@ -5136,23 +5136,23 @@ fn the_record_that_carries_the_push_past_the_full_distance_crosses_and_enters_th
             "Windows at {windows_scale}x"
         );
     }
-    // Home from a Mac at 2x the same way, the returning pointer lands 70 px in from the seam.
+    // Home from a Mac at 2x the same way, the returning pointer lands 42 px in from the seam.
     let topology = scaled_pair(1.0, 2.0);
     let mut returning =
         controlling_across_scales(topology, 1, Point::new(399.0, 50.0), Point::new(1.0, 0.0));
     let onto = |counts: f64| NormalizedInput::relative(Point::new(counts, 0.0));
     capture_on_route(&mut returning, onto(60.0), ms(1));
     capture_on_route(&mut returning, onto(-66.0), ms(2));
-    let short = capture_on_route(&mut returning, onto(-200.0), ms(3));
+    let short = capture_on_route(&mut returning, onto(-120.0), ms(3));
     assert!(!sends_release_all(&short));
     assert!(sends_release_all(&capture_on_route(
         &mut returning,
-        onto(-120.0),
+        onto(-72.0),
         ms(4)
     )));
     assert_eq!(
         complete_return(&mut returning, 1, ms(5)),
-        (DisplayId(1), Point::new(329.0, 50.0))
+        (DisplayId(1), Point::new(357.0, 50.0))
     );
 }
 
@@ -5378,10 +5378,10 @@ fn motion_leaning_more_along_the_edge_than_half_its_push_never_crosses() {
     rest_on_right_edge(&mut sideways, ms(0));
     assert_eq!(pushed_through(&mut sideways, 25.0, 13.0), None);
     assert_eq!(sideways.mode(), SourceMode::Local);
-    // 25 out and 12.5 along is straight enough: the tenth record reaches the full distance.
+    // 25 out and 12.5 along is straight enough: the sixth record reaches the full distance.
     let mut straight = source();
     rest_on_right_edge(&mut straight, ms(0));
-    assert_eq!(pushed_through(&mut straight, 25.0, 12.5), Some(10));
+    assert_eq!(pushed_through(&mut straight, 25.0, 12.5), Some(6));
 }
 
 #[test]
@@ -5427,8 +5427,8 @@ fn leaving_the_edge_inward_starts_the_push_over() {
 
 #[test]
 fn a_pause_in_the_push_starts_it_over() {
-    // 240 in, a pause, then 240 more: two pushes, neither the full distance.
-    let most = 240.0;
+    // 140 in, a pause, then 140 more: two pushes, neither the full distance.
+    let most = 140.0;
     let mut paused = source();
     rest_on_right_edge(&mut paused, ms(0));
     assert!(
@@ -5898,7 +5898,15 @@ fn mac_source_stream() -> Vec<(u8, u64, u64)> {
     };
     move_to(&mut source, Point::new(30.0, 41.5), ms(0));
     move_to(&mut source, Point::new(0.25, 41.5), ms(0));
-    let crossed = feed(&mut stream, &mut source, -263.7, 0.0, 1);
+    // Each seam push carries 13.7 past the full distance, so the stream holds whatever it is.
+    let past = 13.7;
+    let crossed = feed(
+        &mut stream,
+        &mut source,
+        -(PUSH_THROUGH_DISTANCE + past),
+        0.0,
+        1,
+    );
     assert!(sends_activation(&crossed));
     let acknowledged = source.on_remote_frame(&activation_ack_for(4, 0, DisplayId(3)), ms(2));
     let ticket = source.capture_route().1 + 1;
@@ -5957,7 +5965,13 @@ fn mac_source_stream() -> Vec<(u8, u64, u64)> {
     keep(&mut stream, &landed);
     feed(&mut stream, &mut source, -40.0, 0.0, 32);
     feed(&mut stream, &mut source, 60.0, 0.0, 33);
-    let home = feed(&mut stream, &mut source, 263.7, 0.0, 34);
+    let home = feed(
+        &mut stream,
+        &mut source,
+        PUSH_THROUGH_DISTANCE + past,
+        0.0,
+        34,
+    );
     assert!(sends_release_all(&home));
     let restore = source.on_remote_frame(
         &Frame::new(SessionEpoch::new(6).unwrap(), 1, Message::ReleaseAck),

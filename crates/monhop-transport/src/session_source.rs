@@ -68,8 +68,9 @@ pub const MAX_SOURCE_EFFECTS: usize = 16;
 pub const ENTRY_GUARD_DISTANCE: f64 = 24.0;
 
 /// Outward travel from a push's first record that carries the pointer over a linked edge, in the
-/// controlling mouse's own units: above a bump's 50, below the 336 a deliberate push carries.
-pub const PUSH_THROUGH_DISTANCE: f64 = 250.0;
+/// controlling mouse's own units: three times a bump's 50, and below the 157 to 184 that logged
+/// deliberate pushes gave up at under 250.
+pub const PUSH_THROUGH_DISTANCE: f64 = 150.0;
 
 /// A push that pauses this long starts over, so separate touches never add up.
 pub const PUSH_THROUGH_RESET: Duration = Duration::from_millis(100);
@@ -3134,7 +3135,12 @@ impl SourceController {
         };
         let target = PointerTarget::new(machine, transition.to_display);
         if target.machine == self.home.machine {
-            log::info!("return: the pointer crossed back over the edge");
+            // The landing display's name shows a return onto a screen the person cannot see.
+            let onto = self
+                .topology
+                .display(target.display)
+                .map_or("an unknown display", |display| display.name.as_str());
+            log::info!("return: the pointer crossed back over the edge onto {onto}");
             self.begin_return_to(
                 target,
                 transition.entry_point,
