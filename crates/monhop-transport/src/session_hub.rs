@@ -1465,7 +1465,7 @@ impl<N: NativeInput> HubLoop<N> {
         let now = self.origin.elapsed();
         let stats = link.io.link_stats(
             session_millis(started_at, now),
-            self.gaps.max_micros(),
+            self.gaps.max_micros_at(now),
             (u64::from(holds), millis_u64(held_max)),
             &link.cancel,
         );

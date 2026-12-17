@@ -927,6 +927,7 @@ fn main() {
     };
     #[cfg(windows)]
     drop(com_apartment);
+    log::logger().flush();
     std::process::exit(exit_code);
 }
 
@@ -970,6 +971,8 @@ fn on_app_event(handle: &tauri::AppHandle, event: tauri::RunEvent) {
             single_instance::stop_answering();
             // This callback is irreversible. Installation must finish before exit is approved.
             handle.state::<Arc<AppController>>().drain_for_exit();
+            // A system quit on macOS ends the process after this callback without returning.
+            log::logger().flush();
         }
         _ => {}
     }

@@ -767,8 +767,9 @@ impl TickGap {
         self.max = self.max.max(now.saturating_sub(self.last));
         self.last = now;
     }
-    pub(crate) fn max_micros(&self) -> u64 {
-        micros_u64(self.max)
+    /// Counts the pause still running at `now`, so a stall that ends the session is on its line.
+    pub(crate) fn max_micros_at(&self, now: Duration) -> u64 {
+        micros_u64(self.max.max(now.saturating_sub(self.last)))
     }
 }
 
@@ -844,6 +845,16 @@ pub(crate) fn session_millis(started_at: Option<Duration>, now: Duration) -> u64
 #[cfg(test)]
 mod close_tests {
     use super::*;
+
+    #[test]
+    fn a_pause_still_running_when_the_session_ends_counts_as_its_longest() {
+        let ms = Duration::from_millis;
+        let mut gaps = TickGap::new(ms(0));
+        gaps.observe(ms(5));
+        gaps.observe(ms(9));
+        assert_eq!(gaps.max_micros_at(ms(10)), 5_000);
+        assert_eq!(gaps.max_micros_at(ms(18_009)), 18_000_000);
+    }
 
     fn closed(reason: &[u8]) -> Option<quinn::ConnectionError> {
         Some(quinn::ConnectionError::ApplicationClosed(

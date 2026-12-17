@@ -1,43 +1,75 @@
 //! A bounded event log on disk, for reading back why sharing stopped. Events only: lifecycle,
 //! failures, counts and timings. Never key identities, typed text, or pointer positions.
+//!
+//! One writer thread owns the disk. A thread that logs only queues its line, so a stalled write
+//! can never hold up input or a session, whose suppression lease lapses within 120 ms.
 
 use std::{
     fs::{File, OpenOptions},
     io::Write,
     panic::Location,
     path::{Path, PathBuf},
-    sync::{Mutex, Once, OnceLock, TryLockError},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    sync::{
+        Mutex, Once, OnceLock,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, SyncSender, TrySendError},
+    },
+    thread::{self, ThreadId},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 /// Three files of this size keep about a day of a reconnect loop and never more than 6 MiB.
 const ROTATE_AT: u64 = 2 * 1024 * 1024;
 const KEPT_FILES: usize = 3;
 const FILE_NAME: &str = "monhop.log";
-/// A panicking thread may already hold the sink, so the panic line waits at most this long.
-const PANIC_LOCK_ATTEMPTS: u32 = 100;
-const PANIC_LOCK_RETRY: Duration = Duration::from_millis(1);
+/// Lines waiting for the writer. Past this a stalled disk costs lines, never a caller's time.
+const QUEUED_LINES: usize = 4096;
+/// A main-thread panic or an exit waits at most this long for queued lines to reach the disk.
+const DRAIN_WAIT: Duration = Duration::from_secs(1);
+const QUEUE_RETRY: Duration = Duration::from_millis(1);
 /// Workspace crates compile with paths relative to the workspace root; libraries and std do not.
 const OWN_SOURCE_ROOTS: [&str; 2] = ["crates", "apps"];
 
 static LOGGER: OnceLock<FileLogger> = OnceLock::new();
 
+enum Entry {
+    /// A line, and how many lines a full queue turned away before it was admitted.
+    Line { dropped: u64, line: String },
+    /// Answered once every entry queued before it is written.
+    Drained(SyncSender<()>),
+}
+
 struct FileLogger {
     path: PathBuf,
     sink: Mutex<Option<(File, u64)>>,
+    queue: OnceLock<SyncSender<Entry>>,
+    writer: OnceLock<ThreadId>,
+    /// Lines a full queue turned away. Held only across a `try_send`, so the count rides in
+    /// exactly the next admitted entry and no caller ever waits on the disk.
+    dropped: Mutex<u64>,
+    /// Set once `init` succeeded, so `path` never waits behind a disk write.
+    active: AtomicBool,
 }
 
 /// Opens `<dir>/monhop.log` (creating `dir`) and installs it as the process logger and panic log.
+/// Without a writer thread there is no file log: writing in place would stall the caller.
 pub fn init(dir: &Path) -> Result<PathBuf, String> {
-    std::fs::create_dir_all(dir).map_err(|error| format!("log folder: {error}"))?;
+    static INIT: Mutex<()> = Mutex::new(());
+    let _one_at_a_time = lock(&INIT);
     let path = dir.join(FILE_NAME);
+    let logger = LOGGER.get_or_init(|| FileLogger::new(path.clone()));
+    // Rotation renames the first folder's file, so the log never moves to another one.
+    if logger.path != path {
+        return Err("log: already writing to another folder".to_owned());
+    }
+    if logger.active.load(Ordering::Acquire) {
+        return Ok(path);
+    }
+    std::fs::create_dir_all(dir).map_err(|error| format!("log folder: {error}"))?;
     let (file, size) = open(&path)?;
-    let logger = LOGGER.get_or_init(|| FileLogger {
-        path: path.clone(),
-        sink: Mutex::new(None),
-    });
+    logger.start_writer(QUEUED_LINES)?;
     *lock(&logger.sink) = Some((file, size));
-    // Second init in one process keeps the first logger; the file just switches.
+    logger.active.store(true, Ordering::Release);
     let _ = log::set_logger(logger);
     log::set_max_level(log::LevelFilter::Debug);
     install_panic_hook();
@@ -88,7 +120,7 @@ fn is_own_source(file: &str) -> bool {
 pub fn path() -> Option<PathBuf> {
     LOGGER
         .get()
-        .filter(|logger| lock(&logger.sink).is_some())
+        .filter(|logger| logger.active.load(Ordering::Acquire))
         .map(|logger| logger.path.clone())
 }
 
@@ -109,6 +141,102 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 impl FileLogger {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            sink: Mutex::new(None),
+            queue: OnceLock::new(),
+            writer: OnceLock::new(),
+            dropped: Mutex::new(0),
+            active: AtomicBool::new(false),
+        }
+    }
+
+    fn start_writer(&'static self, capacity: usize) -> Result<(), String> {
+        if self.queue.get().is_some() {
+            return Ok(());
+        }
+        let (queue, entries) = mpsc::sync_channel(capacity);
+        thread::Builder::new()
+            .name("monhop-log".into())
+            .spawn(move || self.write_queued(entries))
+            .map_err(|error| format!("log writer: {error}"))?;
+        // A concurrent start that lost the race drops its queue, which ends its writer.
+        let _ = self.queue.set(queue);
+        Ok(())
+    }
+
+    fn write_queued(&self, entries: Receiver<Entry>) {
+        let _ = self.writer.set(thread::current().id());
+        for entry in entries {
+            match entry {
+                Entry::Line { dropped, line } => {
+                    let mut sink = lock(&self.sink);
+                    if dropped > 0 {
+                        self.append(&mut sink, &dropped_line(SystemTime::now(), dropped));
+                    }
+                    self.append(&mut sink, &line);
+                }
+                Entry::Drained(done) => {
+                    let _ = done.try_send(());
+                }
+            }
+        }
+    }
+
+    /// Never waits and never touches the disk: a full queue turns the line away, and the next
+    /// admitted line carries how many were lost.
+    fn submit(&self, line: String) {
+        if let Some(queue) = self.queue.get() {
+            self.admit(queue, line, true);
+        }
+    }
+
+    /// Queues `line` with the count of lines turned away before it; a refused line is counted
+    /// only when `count_refused`.
+    fn admit(&self, queue: &SyncSender<Entry>, line: String, count_refused: bool) -> bool {
+        let mut dropped = lock(&self.dropped);
+        let admitted = queue
+            .try_send(Entry::Line {
+                dropped: *dropped,
+                line,
+            })
+            .is_ok();
+        if admitted {
+            *dropped = 0;
+        } else if count_refused {
+            *dropped += 1;
+        }
+        admitted
+    }
+
+    /// Waits until every line queued before this call is written, at most `wait`. A count of
+    /// turned-away lines no later line carried is written first.
+    fn drain(&self, wait: Duration) -> bool {
+        let Some(queue) = self.queue.get() else {
+            return true;
+        };
+        if self.on_writer() {
+            return false;
+        }
+        let deadline = Instant::now() + wait;
+        while *lock(&self.dropped) > 0 && !self.admit(queue, String::new(), false) {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(QUEUE_RETRY);
+        }
+        let (done, answered) = mpsc::sync_channel(1);
+        send_before(queue, Entry::Drained(done), deadline)
+            && answered
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .is_ok()
+    }
+
+    fn on_writer(&self) -> bool {
+        self.writer.get() == Some(&thread::current().id())
+    }
+
     fn append(&self, sink: &mut Option<(File, u64)>, line: &str) {
         let Some((file, size)) = sink.as_mut() else {
             return;
@@ -125,17 +253,24 @@ impl FileLogger {
         }
     }
 
-    /// Never blocks for good: the panicking thread itself may hold the sink.
+    /// Queues only, so a panic on an input thread never waits. A panic on the main thread ends
+    /// the process, so it alone waits for its line to reach the disk, at most `DRAIN_WAIT`.
     fn append_panic(&self, line: &str) {
-        for _ in 0..PANIC_LOCK_ATTEMPTS {
-            match self.sink.try_lock() {
-                Ok(mut sink) => return self.append(&mut sink, line),
-                Err(TryLockError::Poisoned(poisoned)) => {
-                    return self.append(&mut poisoned.into_inner(), line);
-                }
-                Err(TryLockError::WouldBlock) => std::thread::sleep(PANIC_LOCK_RETRY),
-            }
+        let Some(queue) = self.queue.get() else {
+            return;
+        };
+        if thread::current().name() != Some("main") {
+            return self.submit(line.to_owned());
         }
+        let deadline = Instant::now() + DRAIN_WAIT;
+        while !self.admit(queue, line.to_owned(), false) {
+            if Instant::now() >= deadline {
+                self.admit(queue, line.to_owned(), true);
+                return;
+            }
+            thread::sleep(QUEUE_RETRY);
+        }
+        self.drain(deadline.saturating_duration_since(Instant::now()));
     }
 }
 
@@ -160,14 +295,34 @@ impl log::Log for FileLogger {
             record.target(),
             record.args()
         );
-        self.append(&mut lock(&self.sink), &line);
+        self.submit(line);
     }
 
+    /// Bounded: an exit never waits on a stalled disk for longer than `DRAIN_WAIT`.
     fn flush(&self) {
-        if let Some((file, _)) = lock(&self.sink).as_mut() {
-            let _ = file.flush();
+        self.drain(DRAIN_WAIT);
+    }
+}
+
+/// Queues `entry`, waiting for room until `deadline`.
+fn send_before(queue: &SyncSender<Entry>, mut entry: Entry, deadline: Instant) -> bool {
+    loop {
+        match queue.try_send(entry) {
+            Ok(()) => return true,
+            Err(TrySendError::Full(back)) if Instant::now() < deadline => {
+                entry = back;
+                thread::sleep(QUEUE_RETRY);
+            }
+            Err(_) => return false,
         }
     }
+}
+
+fn dropped_line(now: SystemTime, dropped: u64) -> String {
+    format!(
+        "{} WARN  monhop_desktop::logging {dropped} earlier log lines were dropped: the disk did not keep up\n",
+        timestamp(now)
+    )
 }
 
 /// monhop.log -> monhop.1.log -> monhop.2.log; the oldest is deleted.
@@ -247,10 +402,7 @@ mod tests {
 
     #[test]
     fn library_noise_stays_out_and_own_events_get_in() {
-        let logger = FileLogger {
-            path: PathBuf::new(),
-            sink: Mutex::new(None),
-        };
+        let logger = FileLogger::new(PathBuf::new());
         let own = log::Metadata::builder()
             .level(log::Level::Debug)
             .target("monhop_transport::session_link")
@@ -292,6 +444,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let path = init(&dir).unwrap();
         assert!(std::thread::spawn(|| panic!("from a test")).join().is_err());
+        assert!(LOGGER.get().unwrap().drain(Duration::from_secs(5)));
         let logged = std::fs::read_to_string(&path).unwrap();
         // The logger is process-wide, so close its file before removing the folder (Windows).
         *lock(&LOGGER.get().unwrap().sink) = None;
@@ -315,23 +468,114 @@ mod tests {
         assert!(!is_own_source("cratesio/src/lib.rs"));
     }
 
-    #[test]
-    fn a_panic_on_the_thread_holding_the_sink_is_dropped_instead_of_deadlocking() {
-        let dir =
-            std::env::temp_dir().join(format!("monhop-panic-log-test-{}", std::process::id()));
+    /// A logger with its own writer and file, leaked as the writer thread needs.
+    fn queued_logger(name: &str, capacity: usize) -> (&'static FileLogger, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("monhop-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(FILE_NAME);
-        let logger = FileLogger {
-            path: path.clone(),
-            sink: Mutex::new(Some(open(&path).unwrap())),
-        };
-        {
-            let _held = lock(&logger.sink);
-            logger.append_panic("dropped\n");
+        let logger: &'static FileLogger = Box::leak(Box::new(FileLogger::new(path.clone())));
+        *lock(&logger.sink) = Some(open(&path).unwrap());
+        logger.start_writer(capacity).unwrap();
+        (logger, path)
+    }
+
+    /// Holds the sink as a write stuck on the disk would, until the returned thread ends.
+    fn stall_disk(logger: &'static FileLogger, stall: Duration) -> std::thread::JoinHandle<()> {
+        let (stalled, stall_started) = std::sync::mpsc::channel();
+        let disk = std::thread::spawn(move || {
+            let _write_in_progress = lock(&logger.sink);
+            stalled.send(()).unwrap();
+            std::thread::sleep(stall);
+        });
+        stall_started.recv().unwrap();
+        disk
+    }
+
+    #[test]
+    fn a_panic_off_the_main_thread_never_waits_on_a_stalled_disk() {
+        const STALL: Duration = Duration::from_secs(2);
+        let (logger, path) = queued_logger("panic-stall-test", 8);
+        let disk = stall_disk(logger, STALL);
+        let started = Instant::now();
+        logger.append_panic("panicked\n");
+        let took = started.elapsed();
+        disk.join().unwrap();
+        assert!(logger.drain(Duration::from_secs(5)));
+        let written = close(logger, &path);
+        assert!(took < STALL / 4, "the panic waited {took:?} on the disk");
+        assert_eq!(written, "panicked\n");
+    }
+
+    fn log_line(logger: &FileLogger, n: usize) {
+        log::Log::log(
+            logger,
+            &log::Record::builder()
+                .level(log::Level::Info)
+                .target("monhop_desktop::test")
+                .args(format_args!("line {n}"))
+                .build(),
+        );
+    }
+
+    fn close(logger: &FileLogger, path: &Path) -> String {
+        let written = std::fs::read_to_string(path).unwrap();
+        // Close the file before removing its folder (Windows).
+        *lock(&logger.sink) = None;
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        written
+    }
+
+    fn numbered_lines(written: &str) -> Vec<usize> {
+        written
+            .lines()
+            .filter_map(|line| line.rsplit_once("line ")?.1.parse().ok())
+            .collect()
+    }
+
+    #[test]
+    fn a_stalled_disk_never_holds_up_a_thread_that_logs() {
+        const STALL: Duration = Duration::from_secs(2);
+        const LINES: usize = 20;
+        let (logger, path) = queued_logger("log-stall-test", 8);
+        let disk = stall_disk(logger, STALL);
+        let started = Instant::now();
+        for n in 0..LINES {
+            log_line(logger, n);
         }
-        logger.append_panic("written\n");
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "written\n");
-        std::fs::remove_dir_all(&dir).unwrap();
+        let took = started.elapsed();
+        disk.join().unwrap();
+        assert!(logger.drain(Duration::from_secs(5)));
+        log_line(logger, LINES);
+        assert!(logger.drain(Duration::from_secs(5)));
+        let written = close(logger, &path);
+        assert!(
+            took < STALL / 4,
+            "logging waited {took:?} on the stalled disk"
+        );
+        let kept = numbered_lines(&written);
+        // How many lines the writer frees before it blocks varies, so notes may split the count.
+        let dropped: usize = written
+            .lines()
+            .filter_map(|line| {
+                let head = line.split_once(" earlier log lines were dropped")?.0;
+                head.rsplit(' ').next()?.parse::<usize>().ok()
+            })
+            .sum();
+        assert!(dropped > 0, "{written}");
+        assert_eq!(kept.len() - 1 + dropped, LINES, "{written}");
+        assert!(kept.windows(2).all(|pair| pair[0] < pair[1]), "{written}");
+        assert_eq!(kept.last(), Some(&LINES));
+    }
+
+    #[test]
+    fn a_drain_waits_for_every_line_queued_before_it() {
+        let (logger, path) = queued_logger("log-drain-test", QUEUED_LINES);
+        for n in 0..500 {
+            log_line(logger, n);
+        }
+        assert!(logger.drain(Duration::from_secs(5)));
+        let written = close(logger, &path);
+        assert_eq!(numbered_lines(&written), (0..500).collect::<Vec<_>>());
     }
 }

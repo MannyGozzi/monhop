@@ -785,6 +785,8 @@ impl Environment for AppEnvironment {
                     #[cfg(windows)]
                     crate::single_instance::stop_answering();
                     controller.drain_for_exit();
+                    // The updater exits the process as soon as this returns.
+                    log::logger().flush();
                 });
             if let Some(endpoint) = endpoint_override(CONFIGURED_ENDPOINT) {
                 builder = builder.endpoints(vec![endpoint]).map_err(describe)?;

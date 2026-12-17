@@ -583,9 +583,10 @@ pub async fn run_session(
         .map(DestinationActor::stats)
         .unwrap_or_default();
     progress.record_receiver(receiver);
+    let now = origin.elapsed();
     progress.record_link(io.link_stats(
-        session_millis(started_at, origin.elapsed()),
-        gaps.max_micros(),
+        session_millis(started_at, now),
+        gaps.max_micros_at(now),
         (
             u64::from(holds) + receiver.holds,
             millis_u64(held_max).max(receiver.held_max_millis),

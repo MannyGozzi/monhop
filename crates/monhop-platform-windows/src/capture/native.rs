@@ -74,6 +74,9 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 const CLOSE_ATTEMPTS: usize = 3;
 /// The loop's longest message wait, which also bounds how late its watchdogs and rereads run.
 const MESSAGE_WAIT_MS: u32 = 5;
+/// A capture-loop step this slow holds every hook and route command behind it, close to the 60 ms
+/// progress check a lease renewal makes.
+const SLOW_STEP: Duration = Duration::from_millis(50);
 const KEYBOARD_INJECTED_FLAGS: u32 = 0x12;
 const MOUSE_INJECTED_FLAGS: u32 = 0x03;
 
@@ -1114,7 +1117,8 @@ fn apply_control_with(
         }
         if let CaptureCommand::LocalAt(position) = command {
             // SendInput can dispatch physical hooks synchronously. Never hold CALLBACK across it.
-            place(position).map_err(|error| control_step_failed("placing the cursor", error))?;
+            timed("placing the cursor", || place(position))
+                .map_err(|error| control_step_failed("placing the cursor", error))?;
         }
         let target = match command {
             CaptureCommand::ActivateRemote { .. } => Some(true),
@@ -1122,8 +1126,10 @@ fn apply_control_with(
             _ => None,
         };
         if let Some(remote) = target {
-            apply_handoff(&shared, remote, &mut transfer)
-                .map_err(|error| control_step_failed("handing held input over", error))?;
+            timed("handing held input over", || {
+                apply_handoff(&shared, remote, &mut transfer)
+            })
+            .map_err(|error| control_step_failed("handing held input over", error))?;
         }
         check_control_live(&shared)?;
         control_state(|state| {
@@ -1220,6 +1226,20 @@ fn apply_handoff(
 }
 
 /// Names the control step behind a failure, which the stop reason alone cannot tell apart.
+/// Runs `run` and names `step` in the log when it held the capture thread for `SLOW_STEP` or more.
+fn timed<T>(step: &'static str, run: impl FnOnce() -> T) -> T {
+    let started = Instant::now();
+    let result = run();
+    let held = started.elapsed();
+    if held >= SLOW_STEP {
+        log::warn!(
+            "native capture: {step} held the capture thread for {} ms",
+            held.as_millis()
+        );
+    }
+    result
+}
+
 fn control_step_failed(step: &'static str, error: NativeCaptureError) -> NativeCaptureError {
     if error != NativeCaptureError::Stopped(StopReason::Requested) {
         log::warn!("native capture control failed while {step}: {error:?}");
@@ -1887,10 +1907,12 @@ fn run(
         if command.is_some()
             || now.saturating_sub(last_ownership_check) >= Duration::from_millis(30)
         {
-            let owns_raw = ordinary_desktop_is_active()
-                && registered_mouse().is_ok_and(|entry| {
-                    entry.is_some_and(|device| owns_mouse_registration(&device, resources.hwnd))
-                });
+            let owns_raw = timed("checking desktop and raw input ownership", || {
+                ordinary_desktop_is_active()
+                    && registered_mouse().is_ok_and(|entry| {
+                        entry.is_some_and(|device| owns_mouse_registration(&device, resources.hwnd))
+                    })
+            });
             if !owns_raw {
                 shared.stop.stop(StopReason::NativeFailure);
             }
@@ -1899,11 +1921,13 @@ fn run(
         if let Some((revision, command)) = command {
             if matches!(command, CaptureCommand::ActivateRemote { .. }) {
                 // Read here, before the remote barrier, so every remote record moves with them.
-                refresh_pointer_settings();
+                timed("reading pointer settings", refresh_pointer_settings);
             }
             let mut completion = ControlCompletion::Failed;
             if !shared.stop.is_stopped() {
-                completion = apply_control(revision, command);
+                completion = timed("applying a route command", || {
+                    apply_control(revision, command)
+                });
             }
             if completion == ControlCompletion::Failed {
                 shared.stop.stop(StopReason::NativeFailure);
@@ -1911,30 +1935,34 @@ fn run(
             control.complete(revision, completion);
         }
         if !shared.stop.is_stopped() {
-            let landed = display_reader.as_mut().and_then(DisplayReader::take);
-            watch_displays(&mut displays, Instant::now(), landed, || {
-                display_reader.as_mut().is_some_and(DisplayReader::request)
+            timed("watching displays", || {
+                let landed = display_reader.as_mut().and_then(DisplayReader::take);
+                watch_displays(&mut displays, Instant::now(), landed, || {
+                    display_reader.as_mut().is_some_and(DisplayReader::request)
+                });
             });
         }
         let mut draining = false;
-        with_callback(|state| {
-            let now = shared.origin.elapsed();
-            state.physical.tick(now, &shared.stop);
-            state.remote();
-            state.settle_motion(now);
-            draining = state.physical.has_suppressed_presses();
-            if now.saturating_sub(last_held_recheck) >= HELD_RECHECK_INTERVAL {
-                last_held_recheck = now;
-                if !state.physical.is_ready_for_suppression() {
-                    let forgotten = state.recheck_initially_held(trusted_key_state);
-                    if forgotten > 0 {
-                        log::info!(
-                            "native capture: {forgotten} press(es) held at capture start now read up without a release; no longer blocking"
-                        );
+        timed("ticking held input", || {
+            with_callback(|state| {
+                let now = shared.origin.elapsed();
+                state.physical.tick(now, &shared.stop);
+                state.remote();
+                state.settle_motion(now);
+                draining = state.physical.has_suppressed_presses();
+                if now.saturating_sub(last_held_recheck) >= HELD_RECHECK_INTERVAL {
+                    last_held_recheck = now;
+                    if !state.physical.is_ready_for_suppression() {
+                        let forgotten = state.recheck_initially_held(trusted_key_state);
+                        if forgotten > 0 {
+                            log::info!(
+                                "native capture: {forgotten} press(es) held at capture start now read up without a release; no longer blocking"
+                            );
+                        }
                     }
                 }
-            }
-            false
+                false
+            })
         });
         if shared.stop.is_stopped() {
             propagate_capture_stop(&shared, &mut revocation_wake_attempted);
@@ -1947,22 +1975,24 @@ fn run(
                 break;
             }
         }
-        let mut message = MSG::default();
-        for _ in 0..64 {
-            // SAFETY: message is writable and this pump owns its thread's windows and hooks.
-            if unsafe { PeekMessageW(&mut message, ptr::null_mut(), 0, 0, PM_REMOVE) } == 0 {
-                break;
+        timed("pumping messages and hooks", || {
+            let mut message = MSG::default();
+            for _ in 0..64 {
+                // SAFETY: message is writable and this pump owns its thread's windows and hooks.
+                if unsafe { PeekMessageW(&mut message, ptr::null_mut(), 0, 0, PM_REMOVE) } == 0 {
+                    break;
+                }
+                if message.message == WM_QUIT {
+                    shared.stop.stop(StopReason::Requested);
+                    break;
+                }
+                // SAFETY: the message was initialized by PeekMessageW on this thread.
+                unsafe {
+                    TranslateMessage(&message);
+                    DispatchMessageW(&message);
+                }
             }
-            if message.message == WM_QUIT {
-                shared.stop.stop(StopReason::Requested);
-                break;
-            }
-            // SAFETY: the message was initialized by PeekMessageW on this thread.
-            unsafe {
-                TranslateMessage(&message);
-                DispatchMessageW(&message);
-            }
-        }
+        });
         // SAFETY: zero handles waits only for messages, with a finite callback watchdog interval.
         if unsafe {
             MsgWaitForMultipleObjectsEx(
