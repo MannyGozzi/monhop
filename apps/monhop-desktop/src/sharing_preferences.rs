@@ -1147,15 +1147,19 @@ pub(crate) fn load_bounded<T: DeserializeOwned + Default>(
     Ok(value)
 }
 
-/// Which network the saved network id is on, as a digest of what its adapter reports. Kept in a
-/// file of its own beside the setup file, which older MonHop builds never read, so the selected
-/// adapter can be followed to a new address on that network without changing the setup file's
-/// format.
+/// Which network the saved network id is on, as a digest of what its adapter reports, and who
+/// knows this computer's address there. Kept in a file of its own beside the setup file, so the
+/// selected adapter can be followed to a new address on that network without changing the setup
+/// file's format. A build older than a field here reads no memo and learns the network again.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct NetworkMemo {
     pub(crate) interface_id: String,
     pub(crate) digest: String,
+    /// Paired computers, by lowercase fingerprint, that have connected to this one at the address
+    /// `interface_id` names. Any other may still hold an earlier address and is told this one.
+    #[serde(default)]
+    pub(crate) reached: BTreeSet<String>,
 }
 
 pub(crate) const NETWORK_MEMO_FILE: &str = "sharing-network.json";
@@ -1562,10 +1566,24 @@ pub(crate) mod tests {
         let memo = NetworkMemo {
             interface_id: "en0:4:192.168.1.160".into(),
             digest: "0123456789abcdef0123456789abcdef".into(),
+            reached: BTreeSet::from(["b".repeat(64)]),
         };
         memo.save(&setup).unwrap();
-        assert_eq!(NetworkMemo::load(&setup), Some(memo));
+        assert_eq!(NetworkMemo::load(&setup), Some(memo.clone()));
         assert!(!setup.exists(), "the setup file is untouched");
+        // A memo from before MonHop recorded who connected names nobody, so everyone is told.
+        fs::write(
+            directory.path(NETWORK_MEMO_FILE),
+            br#"{"interfaceId":"en0:4:192.168.1.160","digest":"0123456789abcdef0123456789abcdef"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            NetworkMemo::load(&setup),
+            Some(NetworkMemo {
+                reached: BTreeSet::new(),
+                ..memo
+            })
+        );
         fs::write(directory.path(NETWORK_MEMO_FILE), b"{\"interfaceId\":1}").unwrap();
         assert_eq!(NetworkMemo::load(&setup), None);
     }

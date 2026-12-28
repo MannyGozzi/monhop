@@ -376,6 +376,15 @@ impl AppController {
         list.save(&list_path)?;
         self.sharing
             .update_setup_file(&setup_path, |file| file.forget(&fingerprint.full_hex()))?;
+        // What its last connection left to record goes in first, so nothing puts it back.
+        self.record_network_notes(&setup_path);
+        let forgotten = self.update_memo(&setup_path, |memo| {
+            memo.reached
+                .remove(&fingerprint_key(&fingerprint.full_hex()));
+        });
+        if let Err(message) = forgotten {
+            log::warn!("forgetting a computer: {message}");
+        }
         crate::autostart::computer_forgotten(&setup_path);
         self.computers_view()
     }
@@ -649,7 +658,8 @@ impl AppController {
     }
 
     /// Saves what the network thread learned: which network the saved one is, the adapter
-    /// followed to a new address on it, and paired computers proven at new addresses.
+    /// followed to a new address on it, paired computers proven at new addresses, and those that
+    /// connected at this computer's own.
     fn record_network_notes(&self, path: &Path) {
         let network = self.sharing.network();
         if !network.knows_network() {
@@ -661,6 +671,15 @@ impl AppController {
                     self.record_network(path, &requested, network)
                 }
                 NetworkNote::Moved(moved) => self.record_move(moved),
+                NetworkNote::Reached {
+                    interface_id,
+                    member,
+                } => self.update_memo(path, |memo| {
+                    // One bound before the address changed says nothing about the new one.
+                    if same_network(&memo.interface_id, &interface_id) {
+                        memo.reached.insert(fingerprint_key(&member.full_hex()));
+                    }
+                }),
             };
             if let Err(message) = recorded {
                 log::warn!("supervisor: {message}");
@@ -677,6 +696,9 @@ impl AppController {
         // The setup file names the new id before the memo does, so a failed save never leaves a
         // memo the saved id no longer matches.
         if let Some(from) = resolved.followed_from {
+            // Computers may learn the new address from here on, whatever fails below, so none
+            // still counts as holding the old one.
+            self.update_memo(path, |memo| memo.reached.clear())?;
             let file = self.cached_setup(path, SETUP_UNREADABLE)?;
             if file.interface_id() != Some(requested) {
                 return Ok(());
@@ -685,11 +707,29 @@ impl AppController {
                 .update_setup_file(path, |file| file.set_interface_id(&resolved.interface_id))?;
             log::info!("supervisor: saved the selected network's new address in place of {from}");
         }
-        let memo = NetworkMemo {
-            interface_id: resolved.interface_id,
-            digest: resolved.digest,
-        };
-        if NetworkMemo::load(path).as_ref() != Some(&memo) {
+        self.update_memo(path, |memo| {
+            if !same_network(&memo.interface_id, &resolved.interface_id) {
+                memo.reached.clear();
+            }
+            memo.interface_id = resolved.interface_id;
+            memo.digest = resolved.digest;
+        })
+    }
+
+    /// Changes the network memo on disk, then for the network thread, so a failed save leaves both
+    /// at the last one kept.
+    fn update_memo(
+        &self,
+        path: &Path,
+        change: impl FnOnce(&mut NetworkMemo),
+    ) -> Result<(), String> {
+        let kept = NetworkMemo::load(path);
+        let mut memo = kept.clone().unwrap_or_default();
+        change(&mut memo);
+        if memo.interface_id.is_empty() {
+            return Ok(());
+        }
+        if kept.as_ref() != Some(&memo) {
             memo.save(path)
                 .map_err(|_| "the network sharing uses could not be recorded".to_owned())?;
         }
@@ -1336,8 +1376,8 @@ fn transition(
     format!("{action} [{displays}; record {record}; decider {decider}]")
 }
 
-/// A choice naming the saved adapter at another address keeps the saved id: only a bind that
-/// follows the adapter knocks, so the paired computers learn the new address.
+/// A choice naming the saved adapter at another address keeps the saved id, so the bind follows
+/// the adapter there only when it is still on the saved network.
 fn network_choice<'a>(saved: Option<&'a str>, chosen: &'a str) -> &'a str {
     match saved {
         Some(saved) if same_adapter(saved, chosen) && !same_network(saved, chosen) => saved,

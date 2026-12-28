@@ -1690,6 +1690,9 @@ pub(crate) mod loopback {
 
     use super::*;
 
+    /// What a loopback endpoint sends as a knock.
+    pub(crate) const KNOCK: [u8; 1] = [0];
+
     pub(crate) fn bind() -> UdpSocket {
         UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap()
     }
@@ -1773,6 +1776,7 @@ pub(crate) mod loopback {
             validate_pins(identity, members)?;
             let lifetime = watch::Sender::new(());
             let signal = RevocationSignal::default();
+            let knocking = socket.try_clone()?;
             let carrier = Carrier {
                 lifetime: lifetime.subscribe(),
                 socket: Arc::new(Loopback {
@@ -1789,7 +1793,9 @@ pub(crate) mod loopback {
             let readdressing = Readdressing {
                 slots: MemberSlots::new(&addresses),
                 knocks: Knocks::new(),
-                knocker: None,
+                knocker: Some(Box::new(move |member| {
+                    knocking.send_to(&KNOCK, member).unwrap();
+                })),
                 relocation: Arc::new(Unchecked),
             };
             Self::assemble(

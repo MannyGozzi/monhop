@@ -1646,8 +1646,9 @@ pub struct SavedNetwork<'a> {
     pub interface_id: &'a str,
     /// The digest recorded for the saved network, when there is one.
     pub digest: Option<&'a str>,
-    /// Members an endpoint this one replaces still owed a knock.
-    pub knocking: &'a [CertificateFingerprint],
+    /// Computers that have connected to this one at the saved address. Any other may still hold
+    /// an earlier one, so it is knocked at.
+    pub reached: &'a [CertificateFingerprint],
 }
 
 /// Unanswered share dialing toward one member and the quiet periods it earns: dials on the one
@@ -1694,12 +1695,28 @@ impl DialPace {
     }
 }
 
-/// Per member: the connects running for it, and whether this computer followed its adapter since
-/// it last reached the member, so a member it waits for is knocked at.
+/// Per member: the connects running for it, and whether the two have yet to connect at this
+/// computer's present address, so a member it waits for is knocked at.
 #[derive(Clone, Copy, Default)]
 struct Want {
     connects: usize,
     knock: bool,
+}
+
+/// What a bind starts each of `peers` with: one not yet `reached` at the bound address is owed a
+/// knock, and an address just `followed` to has reached nobody.
+fn first_wants(
+    peers: &[GroupPeer],
+    followed: bool,
+    reached: &[CertificateFingerprint],
+) -> Box<[Want]> {
+    peers
+        .iter()
+        .map(|peer| Want {
+            connects: 0,
+            knock: followed || !reached.contains(&peer.fingerprint),
+        })
+        .collect()
 }
 
 /// One connect's claim that its member is wanted, withdrawn when the connect ends.
@@ -1747,6 +1764,9 @@ pub struct GroupEndpoint {
     pace: RefCell<Box<[DialPace]>>,
     /// Moves the endpoint proved and saved, until the app takes them.
     moves: RefCell<Option<channel::UnboundedReceiver<MemberMoved>>>,
+    /// Members no longer owed a knock, for the app to record.
+    reached: channel::UnboundedSender<CertificateFingerprint>,
+    take_reached: RefCell<Option<channel::UnboundedReceiver<CertificateFingerprint>>>,
     _recording: Router,
     revocation: RevocationSignal,
     handle: EndpointHandle,
@@ -1759,8 +1779,8 @@ impl GroupEndpoint {
     /// admitted computer without one can open only setup links. A paired computer left out, off
     /// the subnet, at an address a group member or an earlier record holds, or past the cap,
     /// fails every connect as `NetworkRoute`; only one with no pairing is `PairingRequired`.
-    /// The selected adapter is followed to a new address on the saved network, and then each
-    /// member this computer waits for is knocked at until it is reached.
+    /// The selected adapter is followed to a new address on the saved network, and each member
+    /// this computer waits for is knocked at until the two have connected at its present address.
     /// Must run on the network runtime, which then hosts the one accept router.
     pub fn bind(
         saved: &SavedNetwork<'_>,
@@ -1807,13 +1827,17 @@ impl GroupEndpoint {
         check_cancel(cancel)?;
         let followed = network.followed_from.is_some();
         let peers: Box<[GroupPeer]> = admitted.into_iter().map(|(peer, _)| peer).collect();
-        let want = peers
+        let want = first_wants(&peers, followed, saved.reached);
+        for (peer, _) in peers
             .iter()
-            .map(|peer| Want {
-                connects: 0,
-                knock: followed || saved.knocking.contains(&peer.fingerprint),
-            })
-            .collect();
+            .zip(want.iter())
+            .filter(|(peer, want)| want.knock && !peer.dials)
+        {
+            log::info!(
+                "group endpoint: {} has not connected at this address yet; knocking until it does",
+                peer.fingerprint.short_hex()
+            );
+        }
         Self::assemble(
             endpoint,
             LocalFacts::new(identity, local_platform),
@@ -1866,6 +1890,7 @@ impl GroupEndpoint {
             move |member| admitting.admits(member),
             recorded,
         )));
+        let (reached, take_reached) = channel::unbounded_channel();
         let revoker = endpoint.revoker();
         // Cancellation must still close the socket while native startup blocks the runtime.
         let revocation = endpoint.revocation_signal();
@@ -1888,6 +1913,8 @@ impl GroupEndpoint {
             want: RefCell::new(want),
             pace,
             moves: RefCell::new(Some(moves)),
+            reached,
+            take_reached: RefCell::new(Some(take_reached)),
             _recording: recording,
             revocation,
             handle: endpoint.handle(),
@@ -1905,15 +1932,10 @@ impl GroupEndpoint {
         self.moves.borrow_mut().take()
     }
 
-    /// Members still owed a knock, for an endpoint that replaces this one.
-    pub fn knocking(&self) -> Vec<CertificateFingerprint> {
-        let want = self.want.borrow();
-        self.peers
-            .iter()
-            .zip(want.iter())
-            .filter(|(_, want)| want.knock)
-            .map(|(peer, _)| peer.fingerprint)
-            .collect()
+    /// Members as each first connects at this computer's present address, once; the app records
+    /// each, so a later bind at that address names it in `SavedNetwork::reached`.
+    pub fn take_reached(&self) -> Option<channel::UnboundedReceiver<CertificateFingerprint>> {
+        self.take_reached.borrow_mut().take()
     }
 
     /// Counts a connect for member `index` in (`starting`) or out, and marks the member wanted
@@ -2358,7 +2380,9 @@ impl GroupEndpoint {
     }
 
     fn authenticated(&self, index: usize, connection: quinn::Connection) -> Authenticated {
-        self.want.borrow_mut()[index].knock = false;
+        if std::mem::take(&mut self.want.borrow_mut()[index].knock) {
+            let _ = self.reached.send(self.peers[index].fingerprint);
+        }
         Authenticated {
             connection,
             heard: self.contacts.borrow()[index].hear(),
@@ -4713,6 +4737,101 @@ mod group_tests {
         .unwrap()
         .with_platform(MEMBER);
         ConfirmedPeerRecord::new(local.fingerprint(), offer).unwrap()
+    }
+
+    #[test]
+    fn a_member_is_owed_a_knock_until_it_has_connected_at_this_address() {
+        let (met, unmet) = (
+            DeviceIdentity::generate().unwrap(),
+            DeviceIdentity::generate().unwrap(),
+        );
+        let peers = [&met, &unmet].map(|identity| GroupPeer {
+            fingerprint: identity.fingerprint(),
+            pin: pin(identity),
+            device: device_id_from_fingerprint(identity.fingerprint()),
+            platform: MEMBER,
+            dials: false,
+        });
+        let owed = |followed, reached: &[CertificateFingerprint]| {
+            first_wants(&peers, followed, reached)
+                .iter()
+                .map(|want| want.knock)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(owed(false, &[met.fingerprint()]), [false, true]);
+        assert_eq!(owed(false, &[]), [true, true]);
+        assert_eq!(
+            owed(true, &[met.fingerprint(), unmet.fingerprint()]),
+            [true, true],
+            "nobody has connected at an address just followed to"
+        );
+    }
+
+    #[tokio::test]
+    async fn waiting_for_a_member_knocks_at_it_only_while_it_is_owed_one() {
+        let computer = Computer::new();
+        let hub = hub(&[&computer], false, &[]);
+        let member = computer.identity.fingerprint();
+        computer.socket.set_nonblocking(true).unwrap();
+        let heard = tokio::net::UdpSocket::from_std(computer.socket.try_clone().unwrap()).unwrap();
+        let knocked = async |within| {
+            let mut datagram = [9; 4];
+            tokio::select! {
+                _ = hub.group.connect(member, SessionPurpose::Setup, NO_AGREEMENT, &hub.cancel) => {
+                    panic!("nothing connects");
+                }
+                received = tokio::time::timeout(within, heard.recv_from(&mut datagram)) => {
+                    received.ok().map(|received| {
+                        let (length, from) = received.unwrap();
+                        (datagram[..length].to_vec(), from)
+                    })
+                }
+            }
+        };
+        assert_eq!(knocked(Duration::from_millis(200)).await, None);
+        hub.group.want.borrow_mut()[0].knock = true;
+        assert_eq!(
+            knocked(DEADLINE).await,
+            Some((loopback::KNOCK.to_vec(), hub.address))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_member_owed_a_knock_is_reported_once_when_it_connects() {
+        let computer = Computer::new();
+        let hub = hub(&[&computer], false, &[]);
+        let remote = computer.dialing(&hub);
+        let fingerprint = remote.fingerprint();
+        let mut reached = hub.group.take_reached().unwrap();
+        let link = || async {
+            tokio::time::timeout(DEADLINE, async {
+                tokio::join!(
+                    hub.group.connect(
+                        fingerprint,
+                        SessionPurpose::Setup,
+                        NO_AGREEMENT,
+                        &hub.cancel
+                    ),
+                    async {
+                        until(|| hub.group.waiting(fingerprint)).await;
+                        remote_dials(&remote, &hub).await
+                    }
+                )
+            })
+            .await
+            .expect("the computer connects")
+        };
+
+        // One that already connected at this address is not reported again.
+        let _first = link().await;
+        assert!(reached.try_recv().is_err());
+
+        hub.group.want.borrow_mut()[0].knock = true;
+        let _second = link().await;
+        assert!(reached.try_recv().is_ok_and(|member| member == fingerprint));
+        assert!(!hub.group.want.borrow()[0].knock);
+        let _third = link().await;
+        assert!(reached.try_recv().is_err());
     }
 
     #[tokio::test]

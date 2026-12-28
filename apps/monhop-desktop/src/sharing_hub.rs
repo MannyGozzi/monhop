@@ -304,7 +304,7 @@ struct Threads {
 }
 
 /// What the network thread learned about the saved network, for the app to record. It outlives
-/// each thread, so a restarted thread still knows the saved network's digest.
+/// each thread, so a restarted thread still knows the saved network.
 #[derive(Default)]
 pub(crate) struct NetworkNotes {
     /// None until the app hands over what it saved.
@@ -323,15 +323,31 @@ pub(crate) enum NetworkNote {
     },
     /// A paired computer proved itself at a new address, which its pairing now records.
     Moved(MemberMoved),
+    /// `member` connected while this computer was at the address `interface_id` names.
+    Reached {
+        interface_id: String,
+        member: CertificateFingerprint,
+    },
 }
 
 impl NetworkNotes {
-    fn digest_for(&self, interface_id: &str) -> Option<String> {
-        lock(&self.known)
+    /// The digest recorded for the network `interface_id` names, and the computers that have
+    /// connected to this one at its address.
+    fn known_for(&self, interface_id: &str) -> (Option<String>, Vec<CertificateFingerprint>) {
+        let known = lock(&self.known);
+        let Some(memo) = known
             .as_ref()
             .and_then(Option::as_ref)
             .filter(|memo| same_network(&memo.interface_id, interface_id))
-            .map(|memo| memo.digest.clone())
+        else {
+            return (None, Vec::new());
+        };
+        let reached = memo
+            .reached
+            .iter()
+            .filter_map(|key| CertificateFingerprint::parse_full(key).ok())
+            .collect();
+        (Some(memo.digest.clone()), reached)
     }
 
     fn hear(&self, note: NetworkNote) {
@@ -610,9 +626,9 @@ pub(crate) trait PortEndpoint: 'static {
         None
     }
 
-    /// Members still owed a knock, for the endpoint that replaces this one.
-    fn knocking(&self) -> Vec<CertificateFingerprint> {
-        Vec::new()
+    /// Members as each first connects at the bound address, once.
+    fn take_reached(&self) -> Option<UnboundedReceiver<CertificateFingerprint>> {
+        None
     }
 
     /// Every other handle must be gone first.
@@ -752,8 +768,8 @@ impl PortEndpoint for GroupEndpoint {
         Self::take_moves(self)
     }
 
-    fn knocking(&self) -> Vec<CertificateFingerprint> {
-        Self::knocking(self)
+    fn take_reached(&self) -> Option<UnboundedReceiver<CertificateFingerprint>> {
+        Self::take_reached(self)
     }
 
     async fn retire(self: Rc<Self>) {
@@ -864,8 +880,6 @@ struct Net<P: ShareHubPort> {
     native_started: bool,
     /// By lowercase fingerprint.
     members: BTreeMap<String, Member<P::Attachment>>,
-    /// Members a retired endpoint still owed a knock, for the next bind.
-    owed_knocks: Vec<CertificateFingerprint>,
 }
 
 struct Bound<E> {
@@ -989,7 +1003,6 @@ async fn run_network<P: ShareHubPort>(
         hub_ended: Rc::new(Notify::new()),
         native_started: false,
         members: BTreeMap::new(),
-        owed_knocks: Vec::new(),
     }));
     while let Some(command) = incoming.recv().await {
         let counted = !matches!(command, Command::Tick);
@@ -1126,10 +1139,8 @@ async fn ensure_endpoint<P: ShareHubPort>(
     match current {
         Some((true, endpoint)) => return Ok(endpoint),
         Some((false, endpoint)) => {
-            let owed = endpoint.knocking();
             drop(endpoint);
             teardown(net).await;
-            net.borrow_mut().owed_knocks = owed;
         }
         None => {}
     }
@@ -1140,11 +1151,11 @@ async fn ensure_endpoint<P: ShareHubPort>(
         .map(GroupPlan::member_controls)
         .unwrap_or_default();
     let notes = Arc::clone(&state.flags.notes);
-    let digest = notes.digest_for(interface_id);
+    let (digest, reached) = notes.known_for(interface_id);
     let saved = SavedNetwork {
         interface_id,
         digest: digest.as_deref(),
-        knocking: &state.owed_knocks,
+        reached: &reached,
     };
     let endpoint = state
         .port
@@ -1165,13 +1176,24 @@ async fn ensure_endpoint<P: ShareHubPort>(
             }
         });
     }
+    let bound_id = network.map_or_else(|| interface_id.to_owned(), |network| network.interface_id);
+    if let Some(mut reached) = endpoint.take_reached() {
+        let notes = Arc::clone(&notes);
+        let interface_id = bound_id.clone();
+        tokio::task::spawn_local(async move {
+            while let Some(member) = reached.recv().await {
+                notes.hear(NetworkNote::Reached {
+                    interface_id: interface_id.clone(),
+                    member,
+                });
+            }
+        });
+    }
     let mut state = net.borrow_mut();
-    state.owed_knocks.clear();
     state.endpoint = Some(Bound {
         endpoint: Rc::clone(&endpoint),
         requested: interface_id.to_owned(),
-        interface_id: network
-            .map_or_else(|| interface_id.to_owned(), |network| network.interface_id),
+        interface_id: bound_id,
         named: members.iter().map(|member| member.fingerprint).collect(),
     });
     state.flags.bound.store(true, Ordering::Release);
@@ -1773,6 +1795,10 @@ mod tests {
         tied: BTreeSet<String>,
         /// Computers never admitted, named or not.
         off_subnet: BTreeSet<String>,
+        /// The network the next binds find; None finds the one asked for, saying nothing.
+        network: Option<ResolvedNetwork>,
+        /// The computers each bind was told had connected at the saved address, in order.
+        reached: Vec<Vec<String>>,
         /// The next forget panics the network thread.
         panic_on_forget: bool,
         /// The next endpoint dropped waits here, marking `dropping` first.
@@ -1865,6 +1891,9 @@ mod tests {
         revocation: RevocationSignal,
         /// Paired computers this bind left out.
         excluded: BTreeSet<String>,
+        network: Option<ResolvedNetwork>,
+        reached: UnboundedSender<CertificateFingerprint>,
+        take_reached: RefCell<Option<UnboundedReceiver<CertificateFingerprint>>>,
     }
 
     impl Drop for FakeEndpoint {
@@ -1915,21 +1944,30 @@ mod tests {
 
         fn bind(
             &self,
-            _saved: &SavedNetwork<'_>,
+            saved: &SavedNetwork<'_>,
             members: &[GroupMemberRecord],
             _cancel: &RevocationSignal,
         ) -> Result<Rc<FakeEndpoint>, SetupFailure> {
             let named = member_keys(members);
-            let excluded = {
-                let state = self.0.state();
+            let (excluded, network) = {
+                let mut state = self.0.state();
+                let told = saved.reached.iter();
+                let told = told.map(|member| fingerprint_key(&member.full_hex()));
+                let told = told.collect();
+                state.reached.push(told);
                 let tied = state.tied.iter().filter(|key| !named.contains(key));
-                state.off_subnet.iter().chain(tied).cloned().collect()
+                let excluded = state.off_subnet.iter().chain(tied).cloned().collect();
+                (excluded, state.network.clone())
             };
             self.0.call(Call::Bind(named));
+            let (reached, take_reached) = mpsc::unbounded_channel();
             Ok(Rc::new(FakeEndpoint {
                 fake: self.0.clone(),
                 revocation: RevocationSignal::default(),
                 excluded,
+                network,
+                reached,
+                take_reached: RefCell::new(Some(take_reached)),
             }))
         }
 
@@ -2032,6 +2070,7 @@ mod tests {
                 };
                 match answer {
                     Some(Answer::Accept(inspection)) => {
+                        let _ = self.reached.send(member);
                         let mut heard = heard.expect("raised as the answer was taken");
                         handed_out(&mut heard);
                         return Ok(PortMember {
@@ -2059,6 +2098,14 @@ mod tests {
             assert!(!panics, "the network thread fails");
             self.fake
                 .call(Call::Forget(fingerprint_key(&member.full_hex())));
+        }
+
+        fn network(&self) -> Option<ResolvedNetwork> {
+            self.network.clone()
+        }
+
+        fn take_reached(&self) -> Option<UnboundedReceiver<CertificateFingerprint>> {
+            self.take_reached.borrow_mut().take()
         }
 
         async fn retire(self: Rc<Self>) {
@@ -2723,6 +2770,60 @@ mod tests {
             .collect();
         assert_eq!(binds.len(), 2);
         assert!(binds[0] < retired && retired < binds[1]);
+        finish(&app, &path);
+    }
+
+    #[test]
+    fn a_computer_that_missed_the_new_address_is_still_owed_it_after_sharing_restarts() {
+        let _test = lock(&crate::NATIVE_LIFECYCLE_TEST_LOCK);
+        let record = trio(3, true);
+        let path = setup_holding("missed-move", &record);
+        let digest = "0123456789abcdef0123456789abcdef";
+        NetworkMemo {
+            interface_id: "en0:4:192.168.1.4".into(),
+            digest: digest.into(),
+            reached: BTreeSet::from([key('B'), key('C')]),
+        }
+        .save(&path)
+        .unwrap();
+        let moved = "en0:4:192.168.1.9";
+        let found = |followed_from| {
+            Some(ResolvedNetwork {
+                interface_id: moved.into(),
+                followed_from,
+                digest: digest.into(),
+            })
+        };
+        let fake = Fake::default();
+        fake.state().network = found(Some([192, 168, 1, 4].into()));
+        let app = app(&fake, &path);
+        let restart = || {
+            let bound = binds(&fake).len();
+            app.set_active(None, None).unwrap();
+            supervise_until(&app, || fake.count(|call| *call == Call::Retire) == bound);
+            app.set_enabled(&key('B'), true, None).unwrap();
+            app.set_enabled(&key('C'), true, None).unwrap();
+            supervise_until(&app, || binds(&fake).len() > bound);
+        };
+
+        // The adapter is followed to a new address while both other computers are off.
+        supervise_until(&app, || {
+            SetupFile::load(&path).unwrap().interface_id() == Some(moved)
+        });
+        assert_eq!(fake.state().reached, [vec![key('B'), key('C')]]);
+
+        // The saved address is now the present one, and neither computer has heard of it.
+        fake.state().network = found(None);
+        restart();
+        assert_eq!(fake.state().reached[1], [""; 0]);
+
+        // B connects and C stays off: only C is owed the address from then on.
+        fake.accept('B', &record);
+        supervise_until(&app, || {
+            NetworkMemo::load(&path).is_some_and(|memo| memo.reached.contains(&key('B')))
+        });
+        restart();
+        assert_eq!(fake.state().reached[2], [key('B')]);
         finish(&app, &path);
     }
 

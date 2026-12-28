@@ -4,6 +4,11 @@ All notable changes to MonHop are recorded here. The format follows Keep a Chang
 
 ## [Unreleased]
 
+### Fixed
+
+- Two computers no longer stay stuck on Connecting after one of them gets a new address on the network, for example when you take a laptop somewhere else and come back. MonHop already told the other computer about the new address, but if that computer was off at the time, the message was forgotten the next time sharing restarted, and neither could find the other until you paired again. MonHop now remembers which computers have connected at the current address and keeps telling the rest until they do. Computers that are already stuck reconnect by themselves once the one whose address changed has this version.
+- Sharing no longer stops when the PC's disk is very busy, such as during a large game download. MonHop waited for each line of its log file to be saved, and a slow disk could hold up the mouse and keyboard long enough to end the session. The log is now written separately.
+
 ## [0.2.25] - 2026-12-15
 
 ### Changed
