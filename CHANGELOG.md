@@ -4,6 +4,8 @@ All notable changes to MonHop are recorded here. The format follows Keep a Chang
 
 ## [Unreleased]
 
+## [0.2.26] - 2026-12-28
+
 ### Fixed
 
 - Two computers no longer stay stuck on Connecting after one of them gets a new address on the network, for example when you take a laptop somewhere else and come back. MonHop already told the other computer about the new address, but if that computer was off at the time, the message was forgotten the next time sharing restarted, and neither could find the other until you paired again. MonHop now remembers which computers have connected at the current address and keeps telling the rest until they do. Computers that are already stuck reconnect by themselves once the one whose address changed has this version.
@@ -468,7 +470,8 @@ Use one keyboard and mouse across Mac and Windows. Pair once, then switch comput
 - Apple notarization and Windows publisher signing are not configured. Your operating system may block or warn about installation.
 - macOS permissions may need approval again after an update.
 
-[Unreleased]: https://github.com/MannyGozzi/monhop/compare/v0.2.25...HEAD
+[Unreleased]: https://github.com/MannyGozzi/monhop/compare/v0.2.26...HEAD
+[0.2.26]: https://github.com/MannyGozzi/monhop/releases/tag/v0.2.26
 [0.2.25]: https://github.com/MannyGozzi/monhop/releases/tag/v0.2.25
 [0.2.24]: https://github.com/MannyGozzi/monhop/releases/tag/v0.2.24
 [0.2.23]: https://github.com/MannyGozzi/monhop/releases/tag/v0.2.23
