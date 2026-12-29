@@ -2956,6 +2956,15 @@ mod tests {
         supervise_until(&app, || {
             sharing_with(&app, 'B') && peer_json(&app, 'C')["phase"] == "error"
         });
+        // C refused before B's worker started leaves the endpoint unused for a moment, which lets
+        // go of it; only what enabling does counts.
+        let used = || {
+            (
+                fake.count(|call| *call == Call::Retire),
+                fake.count(|call| matches!(call, Call::Bind(_))),
+            )
+        };
+        let before = used();
         // The file records index 4; the adapter came back as index 9 with its stable id and
         // address. B's session is kept, and C's next worker dials under the renumbered id over
         // the endpoint bound under the old one.
@@ -2964,8 +2973,7 @@ mod tests {
         supervise_until(&app, || sharing_with(&app, 'C'));
         assert!(sharing_with(&app, 'B'));
         assert_eq!((fake.added('B'), fake.added('C')), (1, 1));
-        assert_eq!(fake.count(|call| *call == Call::Retire), 0);
-        assert_eq!(fake.count(|call| matches!(call, Call::Bind(_))), 1);
+        assert_eq!(used(), before);
         let file = SetupFile::load(&path).unwrap();
         assert_eq!(file.interface_id(), Some("en0:9:192.168.1.4"));
         finish(&app, &path);
