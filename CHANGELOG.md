@@ -4,6 +4,8 @@ All notable changes to MonHop are recorded here. The format follows Keep a Chang
 
 ## [Unreleased]
 
+## [0.2.27] - 2026-12-28
+
 ### Fixed
 
 - Two computers no longer get stuck on Connecting when the other computer could not save this one's new address, for example because its disk was full, and then restarted. A computer that waits now repeats its address about every 5 minutes, so the two find each other again without pairing again.
@@ -476,7 +478,8 @@ Use one keyboard and mouse across Mac and Windows. Pair once, then switch comput
 - Apple notarization and Windows publisher signing are not configured. Your operating system may block or warn about installation.
 - macOS permissions may need approval again after an update.
 
-[Unreleased]: https://github.com/MannyGozzi/monhop/compare/v0.2.26...HEAD
+[Unreleased]: https://github.com/MannyGozzi/monhop/compare/v0.2.27...HEAD
+[0.2.27]: https://github.com/MannyGozzi/monhop/releases/tag/v0.2.27
 [0.2.26]: https://github.com/MannyGozzi/monhop/releases/tag/v0.2.26
 [0.2.25]: https://github.com/MannyGozzi/monhop/releases/tag/v0.2.25
 [0.2.24]: https://github.com/MannyGozzi/monhop/releases/tag/v0.2.24
