@@ -10,7 +10,7 @@ use std::{
 use monhop_transport::{
     crypto::CertificateFingerprint,
     guarded_endpoint::MemberMoved,
-    session_setup::{DisplayTopology, InspectedPeer, ResolvedNetwork, same_adapter, same_network},
+    session_setup::{DisplayTopology, InspectedPeer, same_adapter, same_network},
 };
 
 use crate::{
@@ -119,6 +119,10 @@ pub struct AppController {
     setup_path: Mutex<Option<PathBuf>>,
     /// A failed start waits this long before the supervisor tries again.
     sharing_retry_after: Mutex<Option<Instant>>,
+    /// When to try saving what is known of the network, while the file lacks some of it.
+    network_unsaved: Mutex<Option<Instant>>,
+    /// Since when the saved network's file cannot be read; see `read_network`.
+    network_unread_since: Mutex<Option<Instant>>,
     /// The supervisor's last parse of the setup file; see `cached_setup`.
     setup_cache: Mutex<Option<CachedSetup>>,
     /// When this computer's displays first failed to read in a row; see `local_displays_fit`.
@@ -137,6 +141,7 @@ const DISPLAYS_WATCH: Duration = Duration::from_secs(1);
 const PAIRING_HOLDS_PORT: &str = "Pairing in progress. Sharing resumes afterwards.";
 const UPDATE_HOLDS_PORT: &str = "Checking for a MonHop update. Sharing resumes in a moment.";
 const SWITCHING_NETWORK: &str = "Switching to the chosen network.";
+const NETWORK_UNREAD: &str = "MonHop is still reading its saved network. Try again in a moment.";
 const SETUP_UNREADABLE: &str = "The saved setup could not be read. Apply a layout again.";
 
 impl AppController {
@@ -366,6 +371,9 @@ impl AppController {
         let fingerprint = parse_fingerprint(fingerprint)?;
         let setup_path = self.setup_path()?;
         let list_path = self.list_path()?;
+        if !self.read_network(&setup_path) {
+            return Err(NETWORK_UNREAD.into());
+        }
         let file = self.load_setup(&setup_path, "The saved setup could not be read.")?;
         log::info!("user: forgot computer {}", short(fingerprint));
         self.release_forgotten(&file, fingerprint)?;
@@ -376,15 +384,7 @@ impl AppController {
         list.save(&list_path)?;
         self.sharing
             .update_setup_file(&setup_path, |file| file.forget(&fingerprint.full_hex()))?;
-        // What its last connection left to record goes in first, so nothing puts it back.
-        self.record_network_notes(&setup_path);
-        let forgotten = self.update_memo(&setup_path, |memo| {
-            memo.reached
-                .remove(&fingerprint_key(&fingerprint.full_hex()));
-        });
-        if let Err(message) = forgotten {
-            log::warn!("forgetting a computer: {message}");
-        }
+        self.forget_reached(&setup_path, fingerprint);
         crate::autostart::computer_forgotten(&setup_path);
         self.computers_view()
     }
@@ -502,6 +502,9 @@ impl AppController {
         }
         let fingerprint = fingerprint.map(parse_fingerprint).transpose()?;
         let path = self.setup_path()?;
+        if !self.read_network(&path) {
+            return Err(NETWORK_UNREAD.into());
+        }
         match fingerprint {
             Some(fingerprint) => log::info!("user: started arranging with {}", short(fingerprint)),
             None => log::info!("user: started arranging"),
@@ -641,8 +644,15 @@ impl AppController {
         let Ok(path) = self.setup_path() else {
             return;
         };
-        self.record_network_notes(&path);
+        let network_read = self.read_network(&path);
+        if network_read {
+            self.record_network_notes();
+            self.save_network(&path);
+        }
         self.watch_local_displays(&path);
+        if !network_read {
+            return;
+        }
         if lock(&self.sharing_retry_after).is_some_and(|until| Instant::now() < until) {
             return;
         }
@@ -660,26 +670,23 @@ impl AppController {
     /// Saves what the network thread learned: which network the saved one is, the adapter
     /// followed to a new address on it, paired computers proven at new addresses, and those that
     /// connected at this computer's own.
-    fn record_network_notes(&self, path: &Path) {
-        let network = self.sharing.network();
-        if !network.knows_network() {
-            network.know_network(NetworkMemo::load(path));
-        }
-        for note in network.take_network_notes() {
+    fn record_network_notes(&self) {
+        for note in self.sharing.network().take_network_notes() {
             let recorded = match note {
-                NetworkNote::Resolved { requested, network } => {
-                    self.record_network(path, &requested, network)
+                // The saved network stays the known one until a paired computer connects there.
+                NetworkNote::Resolved(network) if network.elsewhere => Ok(()),
+                NetworkNote::Resolved(network) => {
+                    self.learn_network(|memo| memo.found(network.interface_id, network.digest));
+                    Ok(())
                 }
                 NetworkNote::Moved(moved) => self.record_move(moved),
-                NetworkNote::Reached {
-                    interface_id,
-                    member,
-                } => self.update_memo(path, |memo| {
-                    // One bound before the address changed says nothing about the new one.
-                    if same_network(&memo.interface_id, &interface_id) {
-                        memo.reached.insert(fingerprint_key(&member.full_hex()));
-                    }
-                }),
+                NetworkNote::Reached { network, member } => {
+                    let member = fingerprint_key(&member.full_hex());
+                    self.learn_network(|memo| {
+                        memo.connected(network.interface_id, network.digest, member);
+                    });
+                    Ok(())
+                }
             };
             if let Err(message) = recorded {
                 log::warn!("supervisor: {message}");
@@ -687,53 +694,106 @@ impl AppController {
         }
     }
 
-    fn record_network(
-        &self,
-        path: &Path,
-        requested: &str,
-        resolved: ResolvedNetwork,
-    ) -> Result<(), String> {
-        // The setup file names the new id before the memo does, so a failed save never leaves a
-        // memo the saved id no longer matches.
-        if let Some(from) = resolved.followed_from {
-            // Computers may learn the new address from here on, whatever fails below, so none
-            // still counts as holding the old one.
-            self.update_memo(path, |memo| memo.reached.clear())?;
-            let file = self.cached_setup(path, SETUP_UNREADABLE)?;
-            if file.interface_id() != Some(requested) {
-                return Ok(());
-            }
-            self.sharing
-                .update_setup_file(path, |file| file.set_interface_id(&resolved.interface_id))?;
-            log::info!("supervisor: saved the selected network's new address in place of {from}");
+    /// Reads the saved network until it is known; false while nothing may connect yet. A file that
+    /// stays unreadable holds sharing back only so long, then counts as absent until it reads.
+    fn read_network(&self, path: &Path) -> bool {
+        let network = self.sharing.network();
+        let known = network.known_network();
+        let mut unread_since = lock(&self.network_unread_since);
+        if known.is_some() && unread_since.is_none() {
+            return true;
         }
-        self.update_memo(path, |memo| {
-            if !same_network(&memo.interface_id, &resolved.interface_id) {
-                memo.reached.clear();
+        let mut memo = match NetworkMemo::load(path) {
+            Ok(memo) => memo,
+            Err(error) => {
+                let since = *unread_since.get_or_insert_with(|| {
+                    log::warn!("supervisor: the saved network could not be read: {error}");
+                    Instant::now()
+                });
+                let absent = known.is_none() && since.elapsed() >= SUPERVISOR_BACKOFF;
+                if absent {
+                    network.know_network(NetworkMemo::default());
+                }
+                return known.is_some() || absent;
             }
-            memo.interface_id = resolved.interface_id;
-            memo.digest = resolved.digest;
-        })
+        };
+        *unread_since = None;
+        drop(unread_since);
+        // It names an earlier address only when stopped before the setup file named the latest.
+        if !memo.earlier.is_empty() {
+            *lock(&self.network_unsaved) = Some(Instant::now());
+        }
+        // What was learned without it, still to be saved, goes on top of what it holds.
+        if let Some(learned) = known {
+            memo.learn(learned);
+        }
+        network.know_network(memo);
+        true
     }
 
-    /// Changes the network memo on disk, then for the network thread, so a failed save leaves both
-    /// at the last one kept.
-    fn update_memo(
-        &self,
-        path: &Path,
-        change: impl FnOnce(&mut NetworkMemo),
-    ) -> Result<(), String> {
-        let kept = NetworkMemo::load(path);
-        let mut memo = kept.clone().unwrap_or_default();
+    /// Changes what is known of the saved network, once read, which `save_network` then writes.
+    fn learn_network(&self, change: impl FnOnce(&mut NetworkMemo)) {
+        let network = self.sharing.network();
+        let known = network.known_network().unwrap_or_default();
+        let mut memo = known.clone();
         change(&mut memo);
-        if memo.interface_id.is_empty() {
-            return Ok(());
+        if memo != known {
+            network.know_network(memo);
+            lock(&self.network_unsaved).get_or_insert_with(Instant::now);
         }
-        if kept.as_ref() != Some(&memo) {
-            memo.save(path)
-                .map_err(|_| "the network sharing uses could not be recorded".to_owned())?;
+    }
+
+    /// Takes a forgotten computer out of those that connected at this address, saved at once even
+    /// while an earlier failure waits to be tried again.
+    fn forget_reached(&self, path: &Path, fingerprint: CertificateFingerprint) {
+        // What its last connection left to record goes in first, so nothing puts it back.
+        self.record_network_notes();
+        self.learn_network(|memo| {
+            memo.reached
+                .remove(&fingerprint_key(&fingerprint.full_hex()));
+        });
+        if let Some(due) = lock(&self.network_unsaved).as_mut() {
+            *due = Instant::now();
         }
-        self.sharing.network().know_network(Some(memo));
+        self.save_network(path);
+    }
+
+    /// Writes what is known of the saved network when the file lacks some of it, trying again
+    /// later when that fails; only the latest is ever written.
+    fn save_network(&self, path: &Path) {
+        let mut unsaved = lock(&self.network_unsaved);
+        if unsaved.is_none_or(|due| Instant::now() < due) {
+            return;
+        }
+        let known = self.sharing.network().known_network().unwrap_or_default();
+        *unsaved = self.write_network(path, &known).err().map(|message| {
+            log::warn!("supervisor: {message}");
+            Instant::now() + SUPERVISOR_BACKOFF
+        });
+    }
+
+    /// Writes the memo and names the adapter's present address in the setup file when that names
+    /// an earlier one. Until it does, the memo names that one too, so stopping anywhere in between
+    /// loses nothing.
+    fn write_network(&self, path: &Path, known: &NetworkMemo) -> Result<(), String> {
+        let save = |earlier: Option<&str>| {
+            NetworkMemo {
+                earlier: earlier.map(str::to_owned).into_iter().collect(),
+                ..known.clone()
+            }
+            .save(path)
+            .map_err(|error| format!("the network sharing uses could not be saved: {error}"))
+        };
+        let file = self.cached_setup(path, SETUP_UNREADABLE)?;
+        let behind = file.interface_id().filter(|saved| known.left(saved));
+        save(behind)?;
+        *lock(&self.network_unread_since) = None;
+        if behind.is_some() {
+            self.sharing
+                .update_setup_file(path, |file| file.set_interface_id(&known.interface_id))?;
+            log::info!("supervisor: saved the selected network's new address");
+            save(None)?;
+        }
         Ok(())
     }
 
@@ -1125,6 +1185,8 @@ impl AppController {
         let result = (|| {
             let setup_path = self.setup_path()?;
             let list_path = self.list_path()?;
+            // What was heard before the pairing goes in first, so none of it replaces the pairing.
+            self.record_network_notes();
             let mut list = ComputerList::load(&list_path)?;
             for pairing in &completed {
                 match list.remember(pairing.fingerprint, pairing.address, pairing.platform) {
@@ -1140,6 +1202,12 @@ impl AppController {
                 }
             }
             list.save(&list_path)?;
+            // Pairing chose the network at its address, whichever one this adapter had it on before.
+            self.learn_network(|memo| {
+                for pairing in &completed {
+                    memo.give_up(&pairing.interface_id);
+                }
+            });
             self.sharing.update_setup_file(&setup_path, |file| {
                 for pairing in &completed {
                     if !pairing.known && file.enabled().len() <= 1 {
@@ -1408,9 +1476,10 @@ mod tests {
         LOCAL, V3_FILE, WINDOWS_PC, file_with, group, inspection, link_of, load_as,
         mirrored_v3_file, opposite, preferences, trio, two_display_record,
     };
-    use crate::sharing_preferences::{ControlMap, topology_of};
+    use crate::sharing_preferences::{ControlMap, NETWORK_MEMO_FILE, topology_of};
     use monhop_core::Platform;
     use monhop_transport::session_link::{LinkDisconnect, LinkEvent};
+    use monhop_transport::session_setup::ResolvedNetwork;
 
     #[test]
     fn actions_are_exclusive_and_shutdown_does_not_wait_for_a_prompt() {
@@ -2481,6 +2550,403 @@ mod tests {
             network_choice(None, "en0:4:192.168.1.4"),
             "en0:4:192.168.1.4"
         );
+    }
+
+    const HOME: &str = "0123456789abcdef0123456789abcdef";
+
+    /// A controller sharing with B on the fixture network, its setup file naming address `setup`
+    /// and its memo `known`, where B connected.
+    fn on_known_network(name: &str, setup: &str, known: &str) -> (AppController, PathBuf) {
+        let path = folder(name).join("sharing.json");
+        let mut file = file_holding(&"A".repeat(64), &group(&preferences()));
+        file.set_interface_id(setup);
+        file.save(&path).unwrap();
+        memo(known, HOME, &['b']).save(&path).unwrap();
+        let controller = AppController::default();
+        controller.use_setup_path(path.clone());
+        assert!(controller.read_network(&path));
+        (controller, path)
+    }
+
+    fn memo(interface_id: &str, digest: &str, reached: &[char]) -> NetworkMemo {
+        NetworkMemo {
+            interface_id: interface_id.into(),
+            digest: digest.into(),
+            reached: reached.iter().map(|c| c.to_string().repeat(64)).collect(),
+            earlier: Vec::new(),
+        }
+    }
+
+    fn resolved(interface_id: &str, digest: &str, from: Option<[u8; 4]>) -> ResolvedNetwork {
+        ResolvedNetwork {
+            interface_id: interface_id.into(),
+            followed_from: from.map(Into::into),
+            digest: digest.into(),
+            elsewhere: false,
+        }
+    }
+
+    fn saved_id(path: &Path) -> Option<String> {
+        let file = SetupFile::load(path).unwrap();
+        file.interface_id().map(str::to_owned)
+    }
+
+    const FIRST: &str = "en0:4:192.168.1.4";
+    const SECOND: &str = "en0:4:192.168.1.9";
+
+    /// `memo`, after the adapter had the addresses `earlier`.
+    fn after(earlier: &[&str], memo: NetworkMemo) -> NetworkMemo {
+        NetworkMemo {
+            earlier: earlier.iter().map(|id| (*id).to_owned()).collect(),
+            ..memo
+        }
+    }
+
+    #[test]
+    fn a_network_that_cannot_be_saved_stays_known_and_its_latest_state_is_saved_later() {
+        let _test = lock(&crate::NATIVE_LIFECYCLE_TEST_LOCK);
+        let (controller, path) = on_known_network("unsaved-network", FIRST, FIRST);
+        // A folder in the memo's place fails every save of it.
+        let memo_file = path.with_file_name(NETWORK_MEMO_FILE);
+        std::fs::remove_file(&memo_file).unwrap();
+        std::fs::create_dir(&memo_file).unwrap();
+        let network = controller.sharing.network();
+        let moved = resolved(SECOND, HOME, Some([192, 168, 1, 4]));
+        network.hear(NetworkNote::Resolved(moved.clone()));
+        controller.record_network_notes();
+        controller.save_network(&path);
+        assert_eq!(
+            network.known_network(),
+            Some(after(&[FIRST], memo(SECOND, HOME, &[])))
+        );
+        assert_eq!(
+            saved_id(&path).as_deref(),
+            Some(FIRST),
+            "the setup file never names an address the memo on disk does not know"
+        );
+
+        network.hear(NetworkNote::Reached {
+            network: moved,
+            member: fingerprint('B'),
+        });
+        controller.record_network_notes();
+        std::fs::remove_dir(&memo_file).unwrap();
+        controller.save_network(&path);
+        assert!(!memo_file.exists(), "it waits before trying again");
+        *lock(&controller.network_unsaved) = Some(Instant::now());
+        controller.save_network(&path);
+        let latest = memo(SECOND, HOME, &['b']);
+        assert_eq!(NetworkMemo::load(&path).unwrap(), latest);
+        assert_eq!(network.known_network(), Some(after(&[FIRST], latest)));
+        assert_eq!(saved_id(&path).as_deref(), Some(SECOND));
+        assert!(lock(&controller.network_unsaved).is_none());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn coming_back_to_an_earlier_address_is_saved_in_both_files() {
+        let _test = lock(&crate::NATIVE_LIFECYCLE_TEST_LOCK);
+        let (controller, path) = on_known_network("round-trip", SECOND, SECOND);
+        let network = controller.sharing.network();
+        for (address, other) in [(FIRST, SECOND), (SECOND, FIRST)] {
+            network.hear(NetworkNote::Resolved(resolved(address, HOME, None)));
+            controller.record_network_notes();
+            controller.save_network(&path);
+            assert_eq!(saved_id(&path).as_deref(), Some(address));
+            let here = memo(address, HOME, &[]);
+            assert_eq!(NetworkMemo::load(&path).unwrap(), here);
+            assert_eq!(network.known_network(), Some(after(&[other], here)));
+        }
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn stopping_anywhere_between_the_saves_loses_neither_the_network_nor_who_connected() {
+        let _test = lock(&crate::NATIVE_LIFECYCLE_TEST_LOCK);
+        // Before the setup file names the latest address, and before the memo drops the earlier.
+        for setup in [FIRST, SECOND] {
+            let (_, path) = on_known_network("half-saved", setup, FIRST);
+            let latest = memo(SECOND, HOME, &['b']);
+            after(&[FIRST], latest.clone()).save(&path).unwrap();
+            let controller = AppController::default();
+            controller.use_setup_path(path.clone());
+            assert!(controller.read_network(&path));
+            let network = controller.sharing.network();
+            assert!(network.known_network().unwrap().covers(setup));
+            controller.save_network(&path);
+            assert_eq!(saved_id(&path).as_deref(), Some(SECOND));
+            assert_eq!(NetworkMemo::load(&path).unwrap(), latest);
+
+            // The network gets another name, and B connects.
+            let renamed = "fedcba9876543210fedcba9876543210";
+            let here = ResolvedNetwork {
+                elsewhere: true,
+                ..resolved(SECOND, renamed, None)
+            };
+            network.hear(NetworkNote::Resolved(here.clone()));
+            controller.record_network_notes();
+            assert!(lock(&controller.network_unsaved).is_none());
+            network.hear(NetworkNote::Reached {
+                network: here,
+                member: fingerprint('B'),
+            });
+            controller.record_network_notes();
+            controller.save_network(&path);
+            assert_eq!(
+                NetworkMemo::load(&path).unwrap(),
+                memo(SECOND, renamed, &['b'])
+            );
+            let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        }
+    }
+
+    #[test]
+    fn the_memo_names_the_setup_files_address_until_that_file_is_saved() {
+        let _test = lock(&crate::NATIVE_LIFECYCLE_TEST_LOCK);
+        let (controller, path) = on_known_network("setup-unsaved", FIRST, FIRST);
+        // The setup file refuses an id this long; the memo does not.
+        let moved = after(&[FIRST], memo(&"x".repeat(2000), HOME, &['b']));
+        controller.sharing.network().know_network(moved.clone());
+        *lock(&controller.network_unsaved) = Some(Instant::now());
+        controller.save_network(&path);
+        assert_eq!(saved_id(&path).as_deref(), Some(FIRST));
+        assert_eq!(NetworkMemo::load(&path).unwrap(), moved);
+        assert!(lock(&controller.network_unsaved).is_some());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_forgotten_computer_leaves_the_memo_at_once() {
+        let _test = lock(&crate::NATIVE_LIFECYCLE_TEST_LOCK);
+        let (controller, path) = on_known_network("forgotten", FIRST, FIRST);
+        let network = controller.sharing.network();
+        // An earlier save that failed waits, and its last connection is not recorded yet.
+        *lock(&controller.network_unsaved) = Some(Instant::now() + SUPERVISOR_BACKOFF);
+        for member in ['B', 'C'] {
+            network.hear(NetworkNote::Reached {
+                network: resolved(FIRST, HOME, None),
+                member: fingerprint(member),
+            });
+        }
+        controller.forget_reached(&path, fingerprint('B'));
+        assert_eq!(NetworkMemo::load(&path).unwrap(), memo(FIRST, HOME, &['c']));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_setup_file_that_could_not_be_brought_up_to_date_is_tried_again() {
+        let _test = lock(&crate::NATIVE_LIFECYCLE_TEST_LOCK);
+        let (_, path) = on_known_network("late-repair", FIRST, FIRST);
+        let latest = memo(SECOND, HOME, &['b']);
+        let half_saved = after(&[FIRST], latest.clone());
+        half_saved.save(&path).unwrap();
+        let setup = std::fs::read(&path).unwrap();
+        std::fs::write(&path, b"damaged").unwrap();
+        let controller = AppController::default();
+        controller.use_setup_path(path.clone());
+        assert!(controller.read_network(&path));
+        controller.save_network(&path);
+        std::fs::write(&path, setup).unwrap();
+        assert_eq!(NetworkMemo::load(&path).unwrap(), half_saved);
+        assert!(lock(&controller.network_unsaved).is_some_and(|due| due > Instant::now()));
+        *lock(&controller.network_unsaved) = Some(Instant::now());
+        controller.save_network(&path);
+        assert_eq!(saved_id(&path).as_deref(), Some(SECOND));
+        assert_eq!(NetworkMemo::load(&path).unwrap(), latest);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_damaged_computer_list_holds_back_no_other_network_note() {
+        let _test = lock(&crate::NATIVE_LIFECYCLE_TEST_LOCK);
+        let (controller, path) = on_known_network("damaged-list", FIRST, FIRST);
+        std::fs::write(controller.list_path().unwrap(), b"damaged").unwrap();
+        let network = controller.sharing.network();
+        network.hear(NetworkNote::Moved(MemberMoved {
+            member: fingerprint('B'),
+            from: "192.168.1.5:24872".parse().unwrap(),
+            to: "192.168.1.6:24872".parse().unwrap(),
+        }));
+        network.hear(NetworkNote::Reached {
+            network: resolved(FIRST, HOME, None),
+            member: fingerprint('C'),
+        });
+        controller.record_network_notes();
+        assert_eq!(
+            network.known_network(),
+            Some(memo(FIRST, HOME, &['b', 'c']))
+        );
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    fn pairing_at(interface_id: &str) -> crate::pairing::CompletedPairing {
+        crate::pairing::CompletedPairing {
+            fingerprint: fingerprint('B'),
+            address: "192.168.1.5:24872".parse().unwrap(),
+            platform: None,
+            interface_id: interface_id.into(),
+            known: true,
+        }
+    }
+
+    #[test]
+    fn pairing_chooses_the_network_at_its_address_and_keeps_what_is_known_of_the_last() {
+        let _test = lock(&crate::NATIVE_LIFECYCLE_TEST_LOCK);
+        let pair_at = |controller: &AppController, interface_id: &str| {
+            controller
+                .pairing
+                .requeue_completed(vec![pairing_at(interface_id)]);
+            controller.adopt_completed_pairings()
+        };
+
+        // At an address this adapter never had on the known network, that one says nothing of it,
+        // and stopping before the new address is saved still finds the known one.
+        let (controller, path) = on_known_network("paired", FIRST, FIRST);
+        let network = controller.sharing.network();
+        network.hear(NetworkNote::Resolved(resolved(FIRST, HOME, None)));
+        pair_at(&controller, SECOND).unwrap();
+        assert!(network.take_network_notes().is_empty());
+        assert_eq!(saved_id(&path).as_deref(), Some(SECOND));
+        let known = memo(FIRST, HOME, &['b']);
+        assert_eq!(NetworkMemo::load(&path).unwrap(), known);
+        assert!(!known.covers(SECOND));
+        // The same network is recognized there; another replaces it.
+        let mut same = known.clone();
+        same.found(SECOND.into(), HOME.into());
+        assert_eq!(same, after(&[FIRST], memo(SECOND, HOME, &[])));
+        let other = "fedcba9876543210fedcba9876543210";
+        same.found(SECOND.into(), other.into());
+        assert_eq!(same, memo(SECOND, other, &[]));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+
+        // At one it did have there, though what is known cannot be saved: the pairing never waits,
+        // and neither now nor after a restart does anything take that address for the last network.
+        let (controller, path) = on_known_network("paired-again", FIRST, FIRST);
+        controller
+            .sharing
+            .network()
+            .know_network(after(&[SECOND], known.clone()));
+        *lock(&controller.network_unsaved) = Some(Instant::now() + SUPERVISOR_BACKOFF);
+        pair_at(&controller, SECOND).unwrap();
+        let restarted = AppController::default();
+        restarted.use_setup_path(path.clone());
+        *lock(&controller.network_unsaved) = Some(Instant::now());
+        for controller in [&restarted, &controller] {
+            assert!(controller.read_network(&path));
+            controller.save_network(&path);
+            let network = controller.sharing.network();
+            assert_eq!(network.known_network(), Some(known.clone()));
+            assert_eq!(NetworkMemo::load(&path).unwrap(), known);
+            assert_eq!(saved_id(&path).as_deref(), Some(SECOND));
+        }
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nothing_connects_until_the_saved_network_is_read_or_given_up_on() {
+        use std::os::unix::fs::PermissionsExt;
+        let _test = lock(&crate::NATIVE_LIFECYCLE_TEST_LOCK);
+        let (_, path) = on_known_network("unread-network", FIRST, FIRST);
+        let permit = |mode| {
+            let permissions = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(path.with_file_name(NETWORK_MEMO_FILE), permissions).unwrap();
+        };
+        let unread = || {
+            let controller = AppController::default();
+            controller.use_setup_path(path.clone());
+            permit(0o0);
+            assert!(!controller.read_network(&path));
+            controller.supervise_sharing();
+            let refused = Some(NETWORK_UNREAD.to_owned());
+            assert_eq!(controller.edit_begin(FIRST.into(), None).err(), refused);
+            assert_eq!(controller.forget_computer(&"B".repeat(64)).err(), refused);
+            assert!(controller.sharing.live_peers().is_empty());
+            assert_eq!(controller.sharing.network().known_network(), None);
+            controller
+        };
+
+        let recovers = unread();
+        permit(0o600);
+        assert!(recovers.read_network(&path));
+        assert_eq!(
+            recovers.sharing.network().known_network(),
+            Some(memo(FIRST, HOME, &['b']))
+        );
+        assert!(lock(&recovers.network_unread_since).is_none());
+
+        let gives_up = unread();
+        give_up_reading(&gives_up, &path);
+        assert_eq!(
+            gives_up.sharing.network().known_network(),
+            Some(NetworkMemo::default())
+        );
+        // Once it reads, what was learned without it goes on top, and none of it is lost.
+        let network = gives_up.sharing.network();
+        network.hear(NetworkNote::Reached {
+            network: resolved(SECOND, HOME, None),
+            member: fingerprint('C'),
+        });
+        gives_up.record_network_notes();
+        permit(0o600);
+        assert!(gives_up.read_network(&path));
+        gives_up.save_network(&path);
+        let latest = memo(SECOND, HOME, &['c']);
+        assert_eq!(NetworkMemo::load(&path).unwrap(), latest);
+        assert_eq!(network.known_network(), Some(after(&[FIRST], latest)));
+        assert_eq!(saved_id(&path).as_deref(), Some(SECOND));
+
+        // One that never reads is replaced as soon as something is learned.
+        let replaces = unread();
+        give_up_reading(&replaces, &path);
+        let network = replaces.sharing.network();
+        network.hear(NetworkNote::Resolved(resolved(FIRST, HOME, None)));
+        replaces.record_network_notes();
+        replaces.save_network(&path);
+        assert_eq!(NetworkMemo::load(&path).unwrap(), memo(FIRST, HOME, &[]));
+        assert!(lock(&replaces.network_unread_since).is_none());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// Reads the network once more, as if it had stayed unreadable long enough to do without.
+    #[cfg(unix)]
+    fn give_up_reading(controller: &AppController, path: &Path) {
+        *lock(&controller.network_unread_since) = Instant::now().checked_sub(SUPERVISOR_BACKOFF);
+        assert!(controller.read_network(path));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pairing_while_the_saved_network_cannot_be_read_loses_none_of_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let _test = lock(&crate::NATIVE_LIFECYCLE_TEST_LOCK);
+        for (paired_at, given_up_on) in [(FIRST, false), (FIRST, true), (SECOND, true)] {
+            let (_, path) = on_known_network("paired-unread", FIRST, FIRST);
+            let permit = |mode| {
+                let permissions = std::fs::Permissions::from_mode(mode);
+                std::fs::set_permissions(path.with_file_name(NETWORK_MEMO_FILE), permissions)
+                    .unwrap();
+            };
+            permit(0o0);
+            let controller = AppController::default();
+            controller.use_setup_path(path.clone());
+            assert!(!controller.read_network(&path));
+            if given_up_on {
+                give_up_reading(&controller, &path);
+            }
+            controller
+                .pairing
+                .requeue_completed(vec![pairing_at(paired_at)]);
+            controller.adopt_completed_pairings().unwrap();
+            controller.save_network(&path);
+            assert_eq!(saved_id(&path).as_deref(), Some(paired_at));
+            permit(0o600);
+            assert!(controller.read_network(&path));
+            controller.save_network(&path);
+            assert_eq!(NetworkMemo::load(&path).unwrap(), memo(FIRST, HOME, &['b']));
+            assert_eq!(saved_id(&path).as_deref(), Some(paired_at));
+            let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        }
     }
 
     #[test]

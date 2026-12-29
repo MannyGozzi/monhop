@@ -1118,6 +1118,7 @@ fn group(local: SocketAddrV4, members: &[(SocketAddrV4, &DeviceIdentity)]) -> Gr
                 pin: paired(identity),
             })
             .collect(),
+        attachment: None,
     }
 }
 

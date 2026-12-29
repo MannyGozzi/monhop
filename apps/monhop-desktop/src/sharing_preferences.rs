@@ -17,7 +17,7 @@ use monhop_transport::{
     session_setup::{
         DisplayDescription, DisplayTopology, InspectedPeer, MAX_DISPLAY_NAME_BYTES,
         MAX_LOGICAL_ORIGIN_ABS, MAX_LOGICAL_SIZE, MAX_NATIVE_DIMENSION, MAX_SCALE_FACTOR,
-        MIN_SCALE_FACTOR,
+        MIN_SCALE_FACTOR, same_adapter, same_network,
     },
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -1160,23 +1160,100 @@ pub(crate) struct NetworkMemo {
     /// `interface_id` names. Any other may still hold an earlier address and is told this one.
     #[serde(default)]
     pub(crate) reached: BTreeSet<String>,
+    /// Ids this adapter had before on this same network, latest last, which a running worker may
+    /// still name. The file keeps only the one the setup file names, and only while it does.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) earlier: Vec<String>,
 }
 
 pub(crate) const NETWORK_MEMO_FILE: &str = "sharing-network.json";
 const MAX_NETWORK_MEMO_BYTES: u64 = 4 * 1024;
+const MAX_EARLIER_ADDRESSES: usize = 32;
 
 impl NetworkMemo {
-    /// Beside `setup`; an absent, damaged or oversized file is no memo, so the network is learned
-    /// again at the next bind.
-    pub(crate) fn load(setup: &Path) -> Option<Self> {
-        load_bounded::<Option<Self>>(
+    /// Beside `setup`; an absent, damaged or oversized file is the empty memo, so the network is
+    /// learned again at the next bind. A file that could not be read is an error instead: what it
+    /// holds still counts.
+    pub(crate) fn load(setup: &Path) -> io::Result<Self> {
+        load_bounded(
             &setup.with_file_name(NETWORK_MEMO_FILE),
             MAX_NETWORK_MEMO_BYTES,
-            |_| Ok(()),
+            |memo: &Self| {
+                (memo.digest.len() <= 64)
+                    .then_some(())
+                    .ok_or_else(invalid_data)
+            },
         )
-        .ok()
-        .flatten()
-        .filter(|memo| !memo.interface_id.is_empty() && memo.digest.len() <= 64)
+        .or_else(|error| match error.kind() {
+            io::ErrorKind::InvalidData => Ok(Self::default()),
+            _ => Err(error),
+        })
+    }
+
+    /// Whether this adapter had the address `interface_id` names before, on this network.
+    pub(crate) fn left(&self, interface_id: &str) -> bool {
+        self.earlier
+            .iter()
+            .any(|earlier| same_network(earlier, interface_id))
+    }
+
+    /// Whether `interface_id` names this network: this adapter at an address it has, or had, here.
+    pub(crate) fn covers(&self, interface_id: &str) -> bool {
+        same_network(&self.interface_id, interface_id) || self.left(interface_id)
+    }
+
+    /// `interface_id` was found on the network `digest` names. Another network or adapter than
+    /// this one starts over.
+    pub(crate) fn found(&mut self, interface_id: String, digest: String) {
+        if self.digest == digest && same_adapter(&self.interface_id, &interface_id) {
+            self.move_to(interface_id);
+        } else {
+            *self = Self {
+                interface_id,
+                digest,
+                ..Self::default()
+            };
+        }
+    }
+
+    /// `member` connected at `interface_id`, on a network now called `digest`: a paired computer
+    /// is there, so it is still this one under whatever name.
+    pub(crate) fn connected(&mut self, interface_id: String, digest: String, member: String) {
+        if same_adapter(&self.interface_id, &interface_id) {
+            self.digest.clone_from(&digest);
+        }
+        self.found(interface_id, digest);
+        self.reached.insert(member);
+    }
+
+    /// Adds what was `learned` while this could not be read.
+    pub(crate) fn learn(&mut self, learned: Self) {
+        for interface_id in learned.earlier.into_iter().chain([learned.interface_id]) {
+            if !interface_id.is_empty() {
+                self.found(interface_id, learned.digest.clone());
+            }
+        }
+        self.reached.extend(learned.reached);
+    }
+
+    /// The network at the address `interface_id` names was chosen anew, so having had that
+    /// address on this one says nothing about it.
+    pub(crate) fn give_up(&mut self, interface_id: &str) {
+        self.earlier
+            .retain(|earlier| !same_network(earlier, interface_id));
+    }
+
+    fn move_to(&mut self, interface_id: String) {
+        self.give_up(&interface_id);
+        if !same_network(&self.interface_id, &interface_id) {
+            // Who connected at another address says nothing about this one.
+            self.reached.clear();
+            self.earlier.push(std::mem::take(&mut self.interface_id));
+            if self.earlier.len() > MAX_EARLIER_ADDRESSES {
+                self.earlier.remove(0);
+            }
+        }
+        self.interface_id = interface_id;
     }
 
     pub(crate) fn save(&self, setup: &Path) -> io::Result<()> {
@@ -1559,17 +1636,19 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_network_memo_round_trips_beside_the_setup_file_and_a_bad_one_is_none() {
+    fn the_network_memo_round_trips_beside_the_setup_file_and_a_bad_one_is_empty() {
         let directory = TestDirectory::new();
         let setup = directory.path(SETUP_FILE);
-        assert_eq!(NetworkMemo::load(&setup), None);
+        let loaded = || NetworkMemo::load(&setup).unwrap();
+        assert_eq!(loaded(), NetworkMemo::default());
         let memo = NetworkMemo {
             interface_id: "en0:4:192.168.1.160".into(),
             digest: "0123456789abcdef0123456789abcdef".into(),
             reached: BTreeSet::from(["b".repeat(64)]),
+            earlier: vec!["en0:4:192.168.1.4".into()],
         };
         memo.save(&setup).unwrap();
-        assert_eq!(NetworkMemo::load(&setup), Some(memo.clone()));
+        assert_eq!(loaded(), memo);
         assert!(!setup.exists(), "the setup file is untouched");
         // A memo from before MonHop recorded who connected names nobody, so everyone is told.
         fs::write(
@@ -1578,14 +1657,41 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert_eq!(
-            NetworkMemo::load(&setup),
-            Some(NetworkMemo {
+            loaded(),
+            NetworkMemo {
                 reached: BTreeSet::new(),
+                earlier: Vec::new(),
                 ..memo
-            })
+            }
         );
         fs::write(directory.path(NETWORK_MEMO_FILE), b"{\"interfaceId\":1}").unwrap();
-        assert_eq!(NetworkMemo::load(&setup), None);
+        assert_eq!(loaded(), NetworkMemo::default());
+        // The longest history fits beside every computer, and still knows its first address.
+        let at = |address: usize| format!("{}:4294967295:192.168.100.{address}", "f".repeat(32));
+        let mut longest = NetworkMemo {
+            interface_id: at(100),
+            digest: "f".repeat(64),
+            ..NetworkMemo::default()
+        };
+        for address in 101..=100 + MAX_EARLIER_ADDRESSES {
+            longest.found(at(address), "f".repeat(64));
+        }
+        longest.reached = (0..MAX_COMPUTERS).map(|n| format!("{n:064x}")).collect();
+        longest.save(&setup).unwrap();
+        assert_eq!(loaded(), longest);
+        assert!(loaded().left(&at(100)));
+        assert_eq!(longest.earlier.len(), 32);
+        longest.found(at(200), "f".repeat(64));
+        assert_eq!(longest.earlier.len(), 32);
+        assert!(!longest.left(&at(100)) && longest.left(&at(101)));
+        // One that cannot be read is not taken for an absent one.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let unreadable = fs::Permissions::from_mode(0o0);
+            fs::set_permissions(directory.path(NETWORK_MEMO_FILE), unreadable).unwrap();
+            assert!(NetworkMemo::load(&setup).is_err());
+        }
     }
 
     impl SharingPreferences {

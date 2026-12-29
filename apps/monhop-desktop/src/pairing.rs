@@ -274,6 +274,15 @@ struct PairingState {
     completed: Vec<CompletedPairing>,
 }
 
+impl PairingState {
+    /// Drops `peer`'s records, and a pairing with it the app has not taken up yet.
+    fn drop_peer(&mut self, peer: CertificateFingerprint) {
+        self.saved
+            .retain(|saved| saved.peer().fingerprint() != peer);
+        self.completed.retain(|pairing| pairing.fingerprint != peer);
+    }
+}
+
 #[derive(Default)]
 pub struct PairingController {
     shutting_down: AtomicBool,
@@ -664,9 +673,7 @@ impl PairingController {
         state.view.busy = false;
         match &result {
             Ok(()) => {
-                state
-                    .saved
-                    .retain(|saved| saved.peer().fingerprint() != peer);
+                state.drop_peer(peer);
                 if state.local.is_some() {
                     state.view.phase = "ready";
                     state.view.message =
@@ -1808,8 +1815,17 @@ mod tests {
             known: false,
         };
         lock(&controller.state).completed.push(completed.clone());
-        assert!(controller.take_completed() == vec![completed]);
+        assert!(controller.take_completed() == vec![completed.clone()]);
         assert!(controller.take_completed().is_empty());
+
+        // One still waiting to be taken up goes with the computer when that is forgotten.
+        let other = CompletedPairing {
+            fingerprint: DeviceIdentity::generate().unwrap().fingerprint(),
+            ..completed.clone()
+        };
+        controller.requeue_completed(vec![completed.clone(), other.clone()]);
+        lock(&controller.state).drop_peer(completed.fingerprint);
+        assert!(controller.take_completed() == vec![other]);
     }
 
     #[test]

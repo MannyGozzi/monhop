@@ -4,6 +4,12 @@ All notable changes to MonHop are recorded here. The format follows Keep a Chang
 
 ## [Unreleased]
 
+### Fixed
+
+- Two computers no longer get stuck on Connecting when the other computer could not save this one's new address, for example because its disk was full, and then restarted. A computer that waits now repeats its address about every 5 minutes, so the two find each other again without pairing again.
+- When another Wi-Fi network happens to give your computer the same address it has at home, MonHop no longer sends its "I'm here" message to that network, where the other computer's address may belong to a stranger's device. It also no longer mistakes that network for yours, which could stop it from following a new address once you were back home. If you replaced or renamed your own router, sharing still connects as before.
+- A disk problem while your computer's address changes no longer means pairing again. If MonHop could not save a new address, or your computer returned to an earlier one, MonHop could lose track of which network it was on and stop following it. It now remembers the network and tries saving again.
+
 ## [0.2.26] - 2026-12-28
 
 ### Fixed

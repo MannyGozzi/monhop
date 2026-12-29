@@ -28,7 +28,7 @@ use monhop_transport::{
     session_link::{LinkCommand, LinkEvent, LinkPersist, run_setup_link_on},
     session_setup::{
         GroupEndpoint, GroupMemberRecord, Heard, InspectedPeer, PeerContact, ResolvedNetwork,
-        SavedNetwork, SetupFailure, same_network,
+        SavedNetwork, SetupFailure, same_adapter,
     },
 };
 use tokio::{
@@ -307,8 +307,9 @@ struct Threads {
 /// each thread, so a restarted thread still knows the saved network.
 #[derive(Default)]
 pub(crate) struct NetworkNotes {
-    /// None until the app hands over what it saved.
-    known: Mutex<Option<Option<NetworkMemo>>>,
+    /// None until the app read what it saved, and nothing binds before that. Ahead of the file
+    /// while that cannot be written.
+    known: Mutex<Option<NetworkMemo>>,
     heard: Mutex<Vec<NetworkNote>>,
 }
 
@@ -316,38 +317,23 @@ pub(crate) struct NetworkNotes {
 const MAX_NETWORK_NOTES: usize = 64;
 
 pub(crate) enum NetworkNote {
-    /// A bind for the saved id `requested` found `network`.
-    Resolved {
-        requested: String,
-        network: ResolvedNetwork,
-    },
+    /// A bind found this network.
+    Resolved(ResolvedNetwork),
     /// A paired computer proved itself at a new address, which its pairing now records.
     Moved(MemberMoved),
-    /// `member` connected while this computer was at the address `interface_id` names.
+    /// `member` connected while this computer was on `network`.
     Reached {
-        interface_id: String,
+        network: ResolvedNetwork,
         member: CertificateFingerprint,
     },
 }
 
 impl NetworkNotes {
-    /// The digest recorded for the network `interface_id` names, and the computers that have
-    /// connected to this one at its address.
-    fn known_for(&self, interface_id: &str) -> (Option<String>, Vec<CertificateFingerprint>) {
-        let known = lock(&self.known);
-        let Some(memo) = known
-            .as_ref()
-            .and_then(Option::as_ref)
-            .filter(|memo| same_network(&memo.interface_id, interface_id))
-        else {
-            return (None, Vec::new());
-        };
-        let reached = memo
-            .reached
-            .iter()
-            .filter_map(|key| CertificateFingerprint::parse_full(key).ok())
-            .collect();
-        (Some(memo.digest.clone()), reached)
+    /// What is known of the network `interface_id` names, at its present address or an earlier one.
+    fn known_for(&self, interface_id: &str) -> Option<NetworkMemo> {
+        lock(&self.known)
+            .clone()
+            .filter(|memo| memo.covers(interface_id))
     }
 
     fn hear(&self, note: NetworkNote) {
@@ -394,13 +380,18 @@ impl SharingNetwork {
         }
     }
 
-    /// Whether the app handed over the saved network's memo yet.
-    pub(crate) fn knows_network(&self) -> bool {
-        lock(&self.notes.known).is_some()
+    /// What is known of the saved network, once the app read it.
+    pub(crate) fn known_network(&self) -> Option<NetworkMemo> {
+        lock(&self.notes.known).clone()
     }
 
-    pub(crate) fn know_network(&self, memo: Option<NetworkMemo>) {
+    pub(crate) fn know_network(&self, memo: NetworkMemo) {
         *lock(&self.notes.known) = Some(memo);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hear(&self, note: NetworkNote) {
+        self.notes.hear(note);
     }
 
     /// Everything learned about the saved network since the last call, oldest first.
@@ -884,10 +875,7 @@ struct Net<P: ShareHubPort> {
 
 struct Bound<E> {
     endpoint: Rc<E>,
-    /// The saved id the bind was asked for; requests naming it keep using this endpoint after
-    /// the adapter was followed to a new address.
-    requested: String,
-    /// The id the adapter answers to now.
+    /// The id the adapter answers to now. Requests may still name an earlier address of it.
     interface_id: String,
     /// The group members the bind named, which won their recorded addresses over other records.
     named: Vec<CertificateFingerprint>,
@@ -1111,9 +1099,9 @@ fn abandoned<P: ShareHubPort>(net: &Shared<P>, request: &ShareRequest) -> bool {
     request.cancel.is_revoked() || net.borrow().shutdown.load(Ordering::Acquire)
 }
 
-/// The endpoint on `interface_id`, bound on first use with the group's members named. One on
-/// another network, revoked, or that left out a member the group names since, is retired first,
-/// ending everything on it.
+/// The endpoint on the adapter `interface_id` names, bound on first use with the group's members
+/// named. One on another adapter, revoked, or that left out a member the group names since, is
+/// retired first, ending everything on it.
 async fn ensure_endpoint<P: ShareHubPort>(
     net: &Shared<P>,
     interface_id: &str,
@@ -1128,8 +1116,7 @@ async fn ensure_endpoint<P: ShareHubPort>(
                 );
             }
             (
-                (same_network(&bound.interface_id, interface_id)
-                    || same_network(&bound.requested, interface_id))
+                same_adapter(&bound.interface_id, interface_id)
                     && !bound.endpoint.revocation().is_stopping()
                     && !left_out,
                 Rc::clone(&bound.endpoint),
@@ -1151,11 +1138,20 @@ async fn ensure_endpoint<P: ShareHubPort>(
         .map(GroupPlan::member_controls)
         .unwrap_or_default();
     let notes = Arc::clone(&state.flags.notes);
-    let (digest, reached) = notes.known_for(interface_id);
+    let known = notes.known_for(interface_id);
+    let reached: Vec<_> = known
+        .iter()
+        .flat_map(|memo| &memo.reached)
+        .filter_map(|key| CertificateFingerprint::parse_full(key).ok())
+        .collect();
     let saved = SavedNetwork {
-        interface_id,
-        digest: digest.as_deref(),
+        // A worker may still name an address the adapter has left since.
+        interface_id: known
+            .as_ref()
+            .map_or(interface_id, |memo| &memo.interface_id),
+        digest: known.as_ref().map(|memo| memo.digest.as_str()),
         reached: &reached,
+        reached_at: known.as_ref().map_or("", |memo| &memo.interface_id),
     };
     let endpoint = state
         .port
@@ -1163,10 +1159,7 @@ async fn ensure_endpoint<P: ShareHubPort>(
     drop(state);
     let network = endpoint.network();
     if let Some(network) = network.clone() {
-        notes.hear(NetworkNote::Resolved {
-            requested: interface_id.to_owned(),
-            network,
-        });
+        notes.hear(NetworkNote::Resolved(network));
     }
     if let Some(mut moves) = endpoint.take_moves() {
         let notes = Arc::clone(&notes);
@@ -1176,23 +1169,21 @@ async fn ensure_endpoint<P: ShareHubPort>(
             }
         });
     }
-    let bound_id = network.map_or_else(|| interface_id.to_owned(), |network| network.interface_id);
-    if let Some(mut reached) = endpoint.take_reached() {
+    if let (Some(network), Some(mut reached)) = (network.clone(), endpoint.take_reached()) {
         let notes = Arc::clone(&notes);
-        let interface_id = bound_id.clone();
         tokio::task::spawn_local(async move {
             while let Some(member) = reached.recv().await {
                 notes.hear(NetworkNote::Reached {
-                    interface_id: interface_id.clone(),
+                    network: network.clone(),
                     member,
                 });
             }
         });
     }
+    let bound_id = network.map_or_else(|| interface_id.to_owned(), |network| network.interface_id);
     let mut state = net.borrow_mut();
     state.endpoint = Some(Bound {
         endpoint: Rc::clone(&endpoint),
-        requested: interface_id.to_owned(),
         interface_id: bound_id,
         named: members.iter().map(|member| member.fingerprint).collect(),
     });
@@ -1797,8 +1788,11 @@ mod tests {
         off_subnet: BTreeSet<String>,
         /// The network the next binds find; None finds the one asked for, saying nothing.
         network: Option<ResolvedNetwork>,
-        /// The computers each bind was told had connected at the saved address, in order.
+        /// The computers each bind was told had connected, in order.
         reached: Vec<Vec<String>>,
+        /// The id each bind was asked for, the network digest it was told, and the address those
+        /// computers connected at.
+        known: Vec<(String, Option<String>, String)>,
         /// The next forget panics the network thread.
         panic_on_forget: bool,
         /// The next endpoint dropped waits here, marking `dropping` first.
@@ -1955,6 +1949,12 @@ mod tests {
                 let told = told.map(|member| fingerprint_key(&member.full_hex()));
                 let told = told.collect();
                 state.reached.push(told);
+                let digest = saved.digest.map(str::to_owned);
+                state.known.push((
+                    saved.interface_id.to_owned(),
+                    digest,
+                    saved.reached_at.to_owned(),
+                ));
                 let tied = state.tied.iter().filter(|key| !named.contains(key));
                 let excluded = state.off_subnet.iter().chain(tied).cloned().collect();
                 (excluded, state.network.clone())
@@ -2783,6 +2783,7 @@ mod tests {
             interface_id: "en0:4:192.168.1.4".into(),
             digest: digest.into(),
             reached: BTreeSet::from([key('B'), key('C')]),
+            earlier: Vec::new(),
         }
         .save(&path)
         .unwrap();
@@ -2792,6 +2793,7 @@ mod tests {
                 interface_id: moved.into(),
                 followed_from,
                 digest: digest.into(),
+                elsewhere: false,
             })
         };
         let fake = Fake::default();
@@ -2820,11 +2822,125 @@ mod tests {
         // B connects and C stays off: only C is owed the address from then on.
         fake.accept('B', &record);
         supervise_until(&app, || {
-            NetworkMemo::load(&path).is_some_and(|memo| memo.reached.contains(&key('B')))
+            NetworkMemo::load(&path).is_ok_and(|memo| memo.reached.contains(&key('B')))
         });
         restart();
         assert_eq!(fake.state().reached[2], [key('B')]);
+        let known = |at: &str| (at.to_owned(), Some(digest.to_owned()), at.to_owned());
+        assert_eq!(
+            fake.state().known,
+            [known("en0:4:192.168.1.4"), known(moved), known(moved)]
+        );
         finish(&app, &path);
+    }
+
+    #[test]
+    fn another_network_at_the_saved_address_replaces_it_only_once_a_computer_connects_there() {
+        let _test = lock(&crate::NATIVE_LIFECYCLE_TEST_LOCK);
+        let record = trio(3, true);
+        let path = setup_holding("elsewhere", &record);
+        let home = NetworkMemo {
+            interface_id: "en0:4:192.168.1.4".into(),
+            digest: "0123456789abcdef0123456789abcdef".into(),
+            reached: BTreeSet::from([key('C')]),
+            earlier: Vec::new(),
+        };
+        home.save(&path).unwrap();
+        let other = "fedcba9876543210fedcba9876543210";
+        let fake = Fake::default();
+        fake.state().network = Some(ResolvedNetwork {
+            interface_id: home.interface_id.clone(),
+            followed_from: None,
+            digest: other.into(),
+            elsewhere: true,
+        });
+        let app = app(&fake, &path);
+        let saved = || NetworkMemo::load(&path).unwrap();
+        supervise_until(&app, || !binds(&fake).is_empty());
+        supervise_idle(&app);
+        assert_eq!(saved(), home);
+
+        fake.accept('B', &record);
+        supervise_until(&app, || saved() != home);
+        assert_eq!(
+            saved(),
+            NetworkMemo {
+                digest: other.into(),
+                reached: BTreeSet::from([key('B'), key('C')]),
+                ..home
+            }
+        );
+        finish(&app, &path);
+    }
+
+    #[test]
+    fn the_saved_network_is_known_by_every_address_the_adapter_had_there() {
+        let notes = NetworkNotes::default();
+        let memo = NetworkMemo {
+            interface_id: "en0:4:192.168.1.9".into(),
+            digest: "0123456789abcdef0123456789abcdef".into(),
+            reached: BTreeSet::from([key('B')]),
+            earlier: vec!["en0:4:192.168.1.4".into()],
+        };
+        assert_eq!(notes.known_for("en0:4:192.168.1.9"), None);
+        *lock(&notes.known) = Some(memo.clone());
+        assert_eq!(notes.known_for("en0:4:192.168.1.9"), Some(memo.clone()));
+        assert_eq!(notes.known_for("en0:4:192.168.1.4"), Some(memo));
+        // One it never had there may be on any network.
+        assert_eq!(notes.known_for("en0:4:192.168.1.5"), None);
+        assert_eq!(notes.known_for("en1:4:192.168.1.9"), None);
+    }
+
+    #[test]
+    fn a_worker_naming_an_address_the_adapter_left_binds_the_latest_one() {
+        let _test = lock(&crate::NATIVE_LIFECYCLE_TEST_LOCK);
+        let record = group(3, &[B, C], everyone(&['B', 'C']));
+        let plan = plan_of(&record, 1);
+        let fake = Fake::default();
+        let network = network_on(&fake);
+        let latest = "en0:4:192.168.1.9";
+        network.know_network(NetworkMemo {
+            interface_id: latest.into(),
+            digest: "0123456789abcdef0123456789abcdef".into(),
+            reached: BTreeSet::new(),
+            earlier: vec![INTERFACE.into()],
+        });
+        fake.accept('B', &record);
+        wait_for(network.connect_share(share_request(&plan, 'B'))).expect("a session");
+        assert_eq!(fake.state().known[0].0, latest);
+        network.release_share(fingerprint('B'));
+        shut(&network);
+    }
+
+    #[test]
+    fn workers_naming_different_addresses_of_one_adapter_share_its_endpoint() {
+        let _test = lock(&crate::NATIVE_LIFECYCLE_TEST_LOCK);
+        let record = group(3, &[B, C], everyone(&['B', 'C']));
+        let plan = plan_of(&record, 1);
+        let fake = Fake::default();
+        // The adapter is at neither address the two workers started with.
+        fake.state().network = Some(ResolvedNetwork {
+            interface_id: "en0:4:192.168.1.20".into(),
+            followed_from: Some([192, 168, 1, 4].into()),
+            digest: "0123456789abcdef0123456789abcdef".into(),
+            elsewhere: false,
+        });
+        let network = network_on(&fake);
+        for (peer, interface_id) in [('B', INTERFACE), ('C', "en0:4:192.168.1.9")] {
+            fake.accept(peer, &record);
+            let request = ShareRequest {
+                interface_id: interface_id.into(),
+                ..share_request(&plan, peer)
+            };
+            wait_for(network.connect_share(request)).expect("a session");
+        }
+        assert_eq!(binds(&fake).len(), 1);
+        assert_eq!(fake.count(|call| *call == Call::Retire), 0);
+        assert!(fake.live('B') && fake.live('C'));
+        for peer in ['B', 'C'] {
+            network.release_share(fingerprint(peer));
+        }
+        shut(&network);
     }
 
     #[test]

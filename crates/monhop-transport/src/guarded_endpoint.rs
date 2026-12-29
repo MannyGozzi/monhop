@@ -247,9 +247,21 @@ pub struct GroupSelection {
     pub interface_index: u32,
     pub local: SocketAddrV4,
     pub members: Vec<GroupMember>,
+    /// The network the adapter was on when this was chosen, as its attachment; a bind that finds
+    /// it on another one fails. None takes the network the bind finds.
+    pub attachment: Option<Vec<u8>>,
 }
 
 impl GroupSelection {
+    fn still_on(&self, found: &[u8]) -> io::Result<()> {
+        match &self.attachment {
+            Some(chosen) if chosen != found => {
+                Err(io::Error::from(io::ErrorKind::ConnectionAborted))
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// Every member needs its own address and its own certificate, never this computer's.
     fn validate(&self, identity: &DeviceIdentity) -> io::Result<PinnedNetwork> {
         let addresses: Vec<_> = self.members.iter().map(|member| member.address).collect();
@@ -1250,6 +1262,7 @@ impl GuardedEndpoint {
                     address: selection.peer,
                     pin: peer_identity.clone(),
                 }],
+                attachment: None,
             },
             identity,
         )
@@ -1267,6 +1280,8 @@ impl GuardedEndpoint {
         let members = member_configs(identity, &selection.members)?;
         let refusing = SecureQuicConfig::server_refusing_all().map_err(io::Error::other)?;
         let prepared = native::prepare(&pinned)?;
+        // The network watch holds the endpoint to this network from here on.
+        selection.still_on(&prepared.lock.selected().network_signature)?;
         let socket = Arc::new(GuardedSocket::new(
             prepared.socket,
             &prepared.lock,
@@ -2044,7 +2059,13 @@ mod tests {
             interface_index: 7,
             local: "192.168.50.10:24800".parse().unwrap(),
             members,
+            attachment: Some(vec![1; 32]),
         };
+        assert!(group(Vec::new()).still_on(&[1; 32]).is_ok());
+        assert!(
+            group(Vec::new()).still_on(&[2; 32]).is_err(),
+            "the adapter joined another network before the bind"
+        );
         let three: Vec<_> = (0..3)
             .map(|index| member(11 + index as u8, &identities[index]))
             .collect();
